@@ -17,6 +17,7 @@ const (
 	sessionCookieName      = "athena_session"
 	deviceCookieName       = "athena_device_id"
 	kaelRefreshCookieName  = "kael_refresh"
+	kaelIDTokenCookieName  = "kael_id_token"
 	kaelStateCookieName    = "kael_state"
 	kaelNonceCookieName    = "kael_nonce"
 	kaelVerifierCookieName = "kael_verifier"
@@ -151,7 +152,11 @@ func (h *Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 
 // Logout revokes the active session and clears auth cookies.
 func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
-	resp, err := h.svc.Logout(r.Context(), readCookie(r, sessionCookieName))
+	resp, err := h.svc.Logout(
+		r.Context(),
+		readCookie(r, sessionCookieName),
+		readCookie(r, kaelIDTokenCookieName),
+	)
 	if err != nil {
 		response.Error(w, err)
 		return
@@ -159,6 +164,7 @@ func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 
 	h.clearCookie(w, sessionCookieName, "/")
 	h.clearCookie(w, kaelRefreshCookieName, "/api/auth")
+	h.clearCookie(w, kaelIDTokenCookieName, "/api/auth")
 	response.JSON(w, http.StatusOK, resp)
 }
 
@@ -253,6 +259,9 @@ func (h *Handler) setAuthCookies(w http.ResponseWriter, result *AuthResult) {
 	if result.RefreshToken != "" {
 		h.setCookie(w, kaelRefreshCookieName, result.RefreshToken, "/api/auth", ttl)
 	}
+	if result.IDToken != "" {
+		h.setCookie(w, kaelIDTokenCookieName, result.IDToken, "/api/auth", ttl)
+	}
 }
 
 func clearAuthCookies(w http.ResponseWriter, secure bool) {
@@ -260,6 +269,7 @@ func clearAuthCookies(w http.ResponseWriter, secure bool) {
 		{sessionCookieName, "/"},
 		{deviceCookieName, "/"},
 		{kaelRefreshCookieName, "/api/auth"},
+		{kaelIDTokenCookieName, "/api/auth"},
 	} {
 		http.SetCookie(w, &http.Cookie{
 			Name:     c.name,

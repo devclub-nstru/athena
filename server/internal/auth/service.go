@@ -132,6 +132,7 @@ func (s *Service) CompleteKaelCallback(
 		return nil, err
 	}
 	result.RefreshToken = tokens.RefreshToken
+	result.IDToken = tokens.IDToken
 	s.recordAudit(ctx, audit.Event{
 		Action:     audit.ActionLoginKael,
 		Outcome:    audit.OutcomeSuccess,
@@ -329,8 +330,9 @@ func (s *Service) RefreshSession(ctx context.Context, rawSessionToken, cookieDev
 	return &RefreshResponse{Refreshed: true, ExpiresAt: newExpiresAt}, tokens.RefreshToken, nil
 }
 
-// Logout revokes the current session and returns an optional Kael logout URL.
-func (s *Service) Logout(ctx context.Context, rawSessionToken string) (*LogoutResponse, error) {
+// Logout revokes the current session and returns an optional Kael logout URL
+// when an id_token_hint is available.
+func (s *Service) Logout(ctx context.Context, rawSessionToken, idTokenHint string) (*LogoutResponse, error) {
 	resp := &LogoutResponse{LoggedOut: true}
 	if rawSessionToken == "" {
 		return resp, nil
@@ -343,7 +345,7 @@ func (s *Service) Logout(ctx context.Context, rawSessionToken string) (*LogoutRe
 
 	sess, err := s.repo.FindActiveSessionByID(ctx, claims.SessionID)
 	if err == nil && sess.AuthMethod == MethodKael && s.kael != nil {
-		resp.LogoutURL = s.kael.LogoutURL()
+		resp.LogoutURL = s.kael.LogoutURL(idTokenHint)
 	}
 
 	if err := s.repo.RevokeSession(ctx, claims.SessionID); err != nil {

@@ -153,14 +153,17 @@ func (k *KaelClient) AuthorizeURL(params *PKCEParams) string {
 	return u.String()
 }
 
-// LogoutURL builds the RP-initiated logout redirect URL if configured.
-func (k *KaelClient) LogoutURL() string {
-	if k.cfg.PostLogoutRedirectURI == "" {
+// LogoutURL builds the RP-initiated logout redirect URL. Kael requires
+// id_token_hint whenever post_logout_redirect_uri is provided.
+func (k *KaelClient) LogoutURL(idTokenHint string) string {
+	if k.cfg.PostLogoutRedirectURI == "" || idTokenHint == "" {
 		return ""
 	}
 	u, _ := url.Parse(strings.TrimRight(k.cfg.Issuer, "/") + "/oidc/logout")
 	q := u.Query()
+	q.Set("id_token_hint", idTokenHint)
 	q.Set("post_logout_redirect_uri", k.cfg.PostLogoutRedirectURI)
+	q.Set("state", "signed_out")
 	u.RawQuery = q.Encode()
 	return u.String()
 }

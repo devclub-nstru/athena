@@ -11,6 +11,7 @@ type AuthResult struct {
 	ExpiresAt    time.Time `json:"expires_at"`
 	SessionToken string    `json:"-"`
 	RefreshToken string    `json:"-"`
+	IDToken      string    `json:"-"`
 	DeviceID     string    `json:"-"`
 }
 
