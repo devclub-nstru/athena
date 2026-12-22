@@ -1,21 +1,15 @@
 package router
 
 import (
-	"context"
-	"encoding/json"
 	"net/http"
-	"time"
 
 	"github.com/devclub-nstru/athena/internal/application"
+	"github.com/devclub-nstru/athena/internal/auth"
+	"github.com/devclub-nstru/athena/internal/health"
+	appmiddleware "github.com/devclub-nstru/athena/internal/middleware"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 )
-
-type healthResponse struct {
-	Status      string `json:"status"`
-	Environment string `json:"environment"`
-	Database    string `json:"database"`
-}
 
 // New constructs the root chi router and attaches middleware and routes.
 func New(app *application.App) *chi.Mux {
@@ -27,36 +21,19 @@ func New(app *application.App) *chi.Mux {
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.Timeout(app.Config.HTTP.RequestTimeout))
 
-	r.Get("/health", healthHandler(app))
+	// Always expose /health so the frontend and probes can inspect DB and auth state.
+	r.Get("/health", health.Handler(app))
+
+	// Gate all application routes behind auth configuration.
+	r.Group(func(protected chi.Router) {
+		protected.Use(appmiddleware.RequireAuthConfigured(app))
+		if app.Auth != nil {
+			protected.Mount("/api/auth", auth.Routes(app.Auth))
+		} else {
+			// When auth is disabled, match /api/auth/* so the middleware rejects it with 503.
+			protected.HandleFunc("/api/auth/*", func(_ http.ResponseWriter, _ *http.Request) {})
+		}
+	})
 
 	return r
-}
-
-func healthHandler(app *application.App) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-		defer cancel()
-
-		resp := healthResponse{
-			Status:      "ok",
-			Environment: app.Config.Env,
-			Database:    "up",
-		}
-		statusCode := http.StatusOK
-
-		if err := app.DB.Ping(ctx); err != nil {
-			app.Logger.Error("health check database ping failed", "error", err)
-			resp.Status = "degraded"
-			resp.Database = "down"
-			statusCode = http.StatusServiceUnavailable
-		}
-
-		writeJSON(w, statusCode, resp)
-	}
-}
-
-func writeJSON(w http.ResponseWriter, statusCode int, payload any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(statusCode)
-	_ = json.NewEncoder(w).Encode(payload)
 }

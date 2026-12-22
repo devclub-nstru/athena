@@ -16,6 +16,74 @@ type Config struct {
 	Env      string
 	HTTP     HTTPConfig
 	Database DatabaseConfig
+	Kael     KaelConfig
+	Auth     AuthConfig
+}
+
+// KaelConfig holds OpenID Connect settings for the Kael auth provider.
+// Values other than Issuer are optional so Athena can boot before Kael is deployed.
+type KaelConfig struct {
+	Issuer                string
+	ClientID              string
+	ClientSecret          string
+	RedirectURI           string
+	PostLogoutRedirectURI string
+}
+
+// AuthMode describes which authentication mechanisms are active.
+type AuthMode string
+
+const (
+	// AuthModeDisabled refuses all auth and API requests because no signing
+	// private key path is configured.
+	AuthModeDisabled AuthMode = "disabled"
+	// AuthModeKeyOnly allows login via signed backup PEM keys only.
+	AuthModeKeyOnly AuthMode = "key_only"
+	// AuthModeBoth allows login via both backup PEM keys and Kael OIDC.
+	AuthModeBoth AuthMode = "both"
+)
+
+// AuthConfig holds local backup authentication settings.
+type AuthConfig struct {
+	PrivateKeyPath string
+}
+
+// IsConfigured reports whether all required Kael OIDC settings are present.
+func (c KaelConfig) IsConfigured() bool {
+	return c.Issuer != "" &&
+		c.ClientID != "" &&
+		c.ClientSecret != "" &&
+		c.RedirectURI != ""
+}
+
+// HasPrivateKey reports whether a backup signing private key path is configured.
+func (c AuthConfig) HasPrivateKey() bool {
+	return c.PrivateKeyPath != ""
+}
+
+// AuthMode returns the effective authentication mode derived from env vars:
+// - no AUTH_PRIVATE_KEY_PATH -> disabled (refuse everything)
+// - AUTH_PRIVATE_KEY_PATH only -> key_only
+// - AUTH_PRIVATE_KEY_PATH + full Kael config -> both
+func (c *Config) AuthMode() AuthMode {
+	if c == nil || !c.Auth.HasPrivateKey() {
+		return AuthModeDisabled
+	}
+	if c.Kael.IsConfigured() {
+		return AuthModeBoth
+	}
+	return AuthModeKeyOnly
+}
+
+// AllowsBackupKeyAuth reports whether backup PEM key login is enabled.
+func (c *Config) AllowsBackupKeyAuth() bool {
+	mode := c.AuthMode()
+	return mode == AuthModeKeyOnly || mode == AuthModeBoth
+}
+
+// AllowsKaelAuth reports whether Kael OIDC login is enabled.
+func (c *Config) AllowsKaelAuth() bool {
+	return c.AuthMode() == AuthModeBoth
 }
 
 // HTTPConfig holds HTTP server and timeout settings.
@@ -122,6 +190,16 @@ func Load() (*Config, error) {
 			MaxConnLifetime: maxConnLifetime,
 			MaxConnIdleTime: maxConnIdleTime,
 			ConnectTimeout:  connectTimeout,
+		},
+		Kael: KaelConfig{
+			Issuer:                getEnv("KAEL_ISSUER", "https://api.kael.devclubxnst.com"),
+			ClientID:              strings.TrimSpace(os.Getenv("KAEL_CLIENT_ID")),
+			ClientSecret:          strings.TrimSpace(os.Getenv("KAEL_CLIENT_SECRET")),
+			RedirectURI:           strings.TrimSpace(os.Getenv("KAEL_REDIRECT_URI")),
+			PostLogoutRedirectURI: strings.TrimSpace(os.Getenv("KAEL_POST_LOGOUT_REDIRECT_URI")),
+		},
+		Auth: AuthConfig{
+			PrivateKeyPath: strings.TrimSpace(os.Getenv("AUTH_PRIVATE_KEY_PATH")),
 		},
 	}, nil
 }

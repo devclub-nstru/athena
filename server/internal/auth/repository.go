@@ -1,0 +1,362 @@
+package auth
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// ErrNotFound is returned when a requested auth record does not exist.
+var ErrNotFound = errors.New("record not found")
+
+// Repository defines persistence operations for users, sessions, and backup keys.
+type Repository interface {
+	// Users
+	FindUserByID(ctx context.Context, id string) (*User, error)
+	FindUserByKaelSub(ctx context.Context, sub string) (*User, error)
+	FindUserByEmail(ctx context.Context, email string) (*User, error)
+	CreateKaelUser(ctx context.Context, claims *KaelIDClaims) (*User, error)
+	LinkAndUpdateKaelUser(ctx context.Context, userID string, claims *KaelIDClaims) (*User, error)
+	UpdateKaelUserProfile(ctx context.Context, userID string, claims *KaelIDClaims) (*User, error)
+
+	// Sessions
+	CreateSession(ctx context.Context, s *Session) (*Session, error)
+	FindActiveSessionByID(ctx context.Context, id string) (*Session, error)
+	RotateSessionRefreshToken(ctx context.Context, sessionID, newHash string, expiresAt time.Time) error
+	RevokeSession(ctx context.Context, id string) error
+	RevokeSessionsByKaelSID(ctx context.Context, kaelSID string) error
+	RevokeSessionsByKaelSub(ctx context.Context, kaelSub string) error
+	TouchSession(ctx context.Context, id string) error
+
+	// Backup keys
+	CreateBackupKey(ctx context.Context, k *BackupKey) (*BackupKey, error)
+	FindActiveBackupKeyByKeyID(ctx context.Context, keyID string) (*BackupKey, error)
+	ListBackupKeysByUser(ctx context.Context, userID string) ([]BackupKey, error)
+	RevokeBackupKey(ctx context.Context, id, userID string) error
+	TouchBackupKey(ctx context.Context, id string) error
+}
+
+// PostgresRepository implements Repository using pgxpool.Pool.
+type PostgresRepository struct {
+	pool *pgxpool.Pool
+}
+
+// NewPostgresRepository constructs a PostgreSQL-backed auth repository.
+func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
+	return &PostgresRepository{pool: pool}
+}
+
+func (r *PostgresRepository) FindUserByID(ctx context.Context, id string) (*User, error) {
+	const q = `
+		SELECT id, kael_sub, email, email_verified, name, picture_url, role, is_active, created_at, updated_at
+		FROM users
+		WHERE id = $1
+	`
+	return scanUser(r.pool.QueryRow(ctx, q, id))
+}
+
+func (r *PostgresRepository) FindUserByKaelSub(ctx context.Context, sub string) (*User, error) {
+	const q = `
+		SELECT id, kael_sub, email, email_verified, name, picture_url, role, is_active, created_at, updated_at
+		FROM users
+		WHERE kael_sub = $1
+	`
+	return scanUser(r.pool.QueryRow(ctx, q, sub))
+}
+
+func (r *PostgresRepository) FindUserByEmail(ctx context.Context, email string) (*User, error) {
+	const q = `
+		SELECT id, kael_sub, email, email_verified, name, picture_url, role, is_active, created_at, updated_at
+		FROM users
+		WHERE LOWER(email) = LOWER($1)
+	`
+	return scanUser(r.pool.QueryRow(ctx, q, strings.TrimSpace(email)))
+}
+
+func (r *PostgresRepository) CreateKaelUser(ctx context.Context, claims *KaelIDClaims) (*User, error) {
+	const q = `
+		INSERT INTO users (kael_sub, email, email_verified, name, picture_url)
+		VALUES ($1, LOWER($2), $3, $4, $5)
+		RETURNING id, kael_sub, email, email_verified, name, picture_url, role, is_active, created_at, updated_at
+	`
+	return scanUser(r.pool.QueryRow(ctx, q,
+		claims.Subject,
+		strings.TrimSpace(claims.Email),
+		claims.EmailVerified,
+		claims.Name,
+		claims.Picture,
+	))
+}
+
+func (r *PostgresRepository) LinkAndUpdateKaelUser(ctx context.Context, userID string, claims *KaelIDClaims) (*User, error) {
+	const q = `
+		UPDATE users
+		SET kael_sub = $2,
+		    email = LOWER($3),
+		    email_verified = $4,
+		    name = CASE WHEN $5 <> '' THEN $5 ELSE name END,
+		    picture_url = CASE WHEN $6 <> '' THEN $6 ELSE picture_url END
+		WHERE id = $1
+		RETURNING id, kael_sub, email, email_verified, name, picture_url, role, is_active, created_at, updated_at
+	`
+	return scanUser(r.pool.QueryRow(ctx, q,
+		userID,
+		claims.Subject,
+		strings.TrimSpace(claims.Email),
+		claims.EmailVerified,
+		claims.Name,
+		claims.Picture,
+	))
+}
+
+func (r *PostgresRepository) UpdateKaelUserProfile(ctx context.Context, userID string, claims *KaelIDClaims) (*User, error) {
+	const q = `
+		UPDATE users
+		SET email = CASE WHEN $2 <> '' THEN LOWER($2) ELSE email END,
+		    email_verified = $3,
+		    name = CASE WHEN $4 <> '' THEN $4 ELSE name END,
+		    picture_url = CASE WHEN $5 <> '' THEN $5 ELSE picture_url END
+		WHERE id = $1
+		RETURNING id, kael_sub, email, email_verified, name, picture_url, role, is_active, created_at, updated_at
+	`
+	return scanUser(r.pool.QueryRow(ctx, q,
+		userID,
+		strings.TrimSpace(claims.Email),
+		claims.EmailVerified,
+		claims.Name,
+		claims.Picture,
+	))
+}
+
+func (r *PostgresRepository) CreateSession(ctx context.Context, s *Session) (*Session, error) {
+	const q = `
+		INSERT INTO sessions (user_id, kael_sid, refresh_token_hash, auth_method, ip_address, user_agent, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		RETURNING id, user_id, kael_sid, refresh_token_hash, auth_method, ip_address, user_agent, expires_at, revoked_at, created_at, last_used_at
+	`
+	return scanSession(r.pool.QueryRow(ctx, q,
+		s.UserID,
+		s.KaelSID,
+		s.RefreshTokenHash,
+		string(s.AuthMethod),
+		s.IPAddress,
+		s.UserAgent,
+		s.ExpiresAt,
+	))
+}
+
+func (r *PostgresRepository) FindActiveSessionByID(ctx context.Context, id string) (*Session, error) {
+	const q = `
+		SELECT id, user_id, kael_sid, refresh_token_hash, auth_method, ip_address, user_agent, expires_at, revoked_at, created_at, last_used_at
+		FROM sessions
+		WHERE id = $1
+		  AND revoked_at IS NULL
+		  AND expires_at > NOW()
+	`
+	return scanSession(r.pool.QueryRow(ctx, q, id))
+}
+
+func (r *PostgresRepository) RotateSessionRefreshToken(ctx context.Context, sessionID, newHash string, expiresAt time.Time) error {
+	const q = `
+		UPDATE sessions
+		SET refresh_token_hash = $2,
+		    expires_at = $3,
+		    last_used_at = NOW()
+		WHERE id = $1
+		  AND revoked_at IS NULL
+	`
+	tag, err := r.pool.Exec(ctx, q, sessionID, newHash, expiresAt)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *PostgresRepository) RevokeSession(ctx context.Context, id string) error {
+	const q = `
+		UPDATE sessions
+		SET revoked_at = NOW()
+		WHERE id = $1 AND revoked_at IS NULL
+	`
+	_, err := r.pool.Exec(ctx, q, id)
+	return err
+}
+
+func (r *PostgresRepository) RevokeSessionsByKaelSID(ctx context.Context, kaelSID string) error {
+	const q = `
+		UPDATE sessions
+		SET revoked_at = NOW()
+		WHERE kael_sid = $1 AND revoked_at IS NULL
+	`
+	_, err := r.pool.Exec(ctx, q, kaelSID)
+	return err
+}
+
+func (r *PostgresRepository) RevokeSessionsByKaelSub(ctx context.Context, kaelSub string) error {
+	const q = `
+		UPDATE sessions
+		SET revoked_at = NOW()
+		WHERE revoked_at IS NULL
+		  AND user_id = (SELECT id FROM users WHERE kael_sub = $1)
+	`
+	_, err := r.pool.Exec(ctx, q, kaelSub)
+	return err
+}
+
+func (r *PostgresRepository) TouchSession(ctx context.Context, id string) error {
+	const q = `UPDATE sessions SET last_used_at = NOW() WHERE id = $1`
+	_, err := r.pool.Exec(ctx, q, id)
+	return err
+}
+
+func (r *PostgresRepository) CreateBackupKey(ctx context.Context, k *BackupKey) (*BackupKey, error) {
+	const q = `
+		INSERT INTO backup_keys (user_id, name, key_id, fingerprint, expires_at)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING id, user_id, name, key_id, fingerprint, expires_at, revoked_at, last_used_at, created_at
+	`
+	return scanBackupKey(r.pool.QueryRow(ctx, q,
+		k.UserID,
+		k.Name,
+		k.KeyID,
+		k.Fingerprint,
+		k.ExpiresAt,
+	))
+}
+
+func (r *PostgresRepository) FindActiveBackupKeyByKeyID(ctx context.Context, keyID string) (*BackupKey, error) {
+	const q = `
+		SELECT id, user_id, name, key_id, fingerprint, expires_at, revoked_at, last_used_at, created_at
+		FROM backup_keys
+		WHERE key_id = $1
+		  AND revoked_at IS NULL
+		  AND (expires_at IS NULL OR expires_at > NOW())
+	`
+	return scanBackupKey(r.pool.QueryRow(ctx, q, keyID))
+}
+
+func (r *PostgresRepository) ListBackupKeysByUser(ctx context.Context, userID string) ([]BackupKey, error) {
+	const q = `
+		SELECT id, user_id, name, key_id, fingerprint, expires_at, revoked_at, last_used_at, created_at
+		FROM backup_keys
+		WHERE user_id = $1
+		ORDER BY created_at DESC
+	`
+	rows, err := r.pool.Query(ctx, q, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	keys := make([]BackupKey, 0)
+	for rows.Next() {
+		k, err := scanBackupKey(rows)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, *k)
+	}
+	return keys, rows.Err()
+}
+
+func (r *PostgresRepository) RevokeBackupKey(ctx context.Context, id, userID string) error {
+	const q = `
+		UPDATE backup_keys
+		SET revoked_at = NOW()
+		WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
+	`
+	tag, err := r.pool.Exec(ctx, q, id, userID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *PostgresRepository) TouchBackupKey(ctx context.Context, id string) error {
+	const q = `UPDATE backup_keys SET last_used_at = NOW() WHERE id = $1`
+	_, err := r.pool.Exec(ctx, q, id)
+	return err
+}
+
+func scanUser(row pgx.Row) (*User, error) {
+	var u User
+	var role string
+	err := row.Scan(
+		&u.ID,
+		&u.KaelSub,
+		&u.Email,
+		&u.EmailVerified,
+		&u.Name,
+		&u.PictureURL,
+		&role,
+		&u.IsActive,
+		&u.CreatedAt,
+		&u.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	u.Role = Role(role)
+	return &u, nil
+}
+
+func scanSession(row pgx.Row) (*Session, error) {
+	var s Session
+	var method string
+	err := row.Scan(
+		&s.ID,
+		&s.UserID,
+		&s.KaelSID,
+		&s.RefreshTokenHash,
+		&method,
+		&s.IPAddress,
+		&s.UserAgent,
+		&s.ExpiresAt,
+		&s.RevokedAt,
+		&s.CreatedAt,
+		&s.LastUsedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.AuthMethod = AuthMethod(method)
+	return &s, nil
+}
+
+func scanBackupKey(row pgx.Row) (*BackupKey, error) {
+	var k BackupKey
+	err := row.Scan(
+		&k.ID,
+		&k.UserID,
+		&k.Name,
+		&k.KeyID,
+		&k.Fingerprint,
+		&k.ExpiresAt,
+		&k.RevokedAt,
+		&k.LastUsedAt,
+		&k.CreatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &k, nil
+}

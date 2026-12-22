@@ -1,0 +1,448 @@
+package auth
+
+import (
+	"context"
+	"crypto/subtle"
+	"errors"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/devclub-nstru/athena/internal/apperror"
+	"github.com/devclub-nstru/athena/internal/config"
+)
+
+const (
+	backupKeySessionTTL = 24 * time.Hour
+	kaelSessionTTL      = 30 * 24 * time.Hour
+)
+
+// Service orchestrates Kael OIDC authentication, backup PEM key authentication,
+// session lifecycle, and backup key management.
+type Service struct {
+	cfg    *config.Config
+	repo   Repository
+	signer *KeySigner
+	kael   *KaelClient
+	logger *slog.Logger
+}
+
+// NewService constructs an auth Service. Returns nil-safe Kael client only when
+// Kael is fully configured.
+func NewService(cfg *config.Config, repo Repository, signer *KeySigner, logger *slog.Logger) *Service {
+	var kael *KaelClient
+	if cfg.AllowsKaelAuth() {
+		kael = NewKaelClient(cfg.Kael)
+	}
+	return &Service{
+		cfg:    cfg,
+		repo:   repo,
+		signer: signer,
+		kael:   kael,
+		logger: logger,
+	}
+}
+
+// IsProduction reports whether the server runs in production mode.
+func (s *Service) IsProduction() bool {
+	return s.cfg.Env == "production"
+}
+
+// StartKaelLogin generates PKCE S256 parameters and the Kael authorization URL.
+func (s *Service) StartKaelLogin() (*PKCEParams, string, error) {
+	if s.kael == nil {
+		return nil, "", apperror.ServiceUnavailable("kael_not_configured", "Kael OIDC authentication is not configured")
+	}
+	pkce, err := GeneratePKCE()
+	if err != nil {
+		return nil, "", apperror.Internal("failed to generate PKCE parameters")
+	}
+	return pkce, s.kael.AuthorizeURL(pkce), nil
+}
+
+// CompleteKaelCallback validates the OIDC callback, upserts the user keyed by
+// Kael sub, and creates an authenticated Athena session.
+func (s *Service) CompleteKaelCallback(
+	ctx context.Context,
+	code, state, expectedState, verifier, expectedNonce string,
+	meta RequestMetadata,
+) (*AuthResult, error) {
+	if s.kael == nil {
+		return nil, apperror.ServiceUnavailable("kael_not_configured", "Kael OIDC authentication is not configured")
+	}
+	if code == "" || state == "" || expectedState == "" || subtle.ConstantTimeCompare([]byte(state), []byte(expectedState)) != 1 {
+		return nil, apperror.BadRequest("invalid_state", "invalid or missing OAuth state")
+	}
+	if verifier == "" || expectedNonce == "" {
+		return nil, apperror.BadRequest("missing_pkce_state", "missing PKCE verifier or nonce cookie")
+	}
+
+	tokens, err := s.kael.ExchangeCode(ctx, code, verifier)
+	if err != nil {
+		s.logger.Warn("kael code exchange failed", "error", err)
+		return nil, apperror.Unauthorized("kael_exchange_failed", "failed to exchange authorization code with Kael")
+	}
+
+	claims, err := s.kael.VerifyIDToken(ctx, tokens.IDToken, expectedNonce)
+	if err != nil {
+		s.logger.Warn("kael id_token verification failed", "error", err)
+		return nil, apperror.Unauthorized("invalid_id_token", "invalid Kael ID token")
+	}
+
+	user, err := s.upsertKaelUser(ctx, claims)
+	if err != nil {
+		return nil, err
+	}
+	if !user.IsActive {
+		return nil, apperror.Forbidden("user_disabled", "this user account has been disabled")
+	}
+
+	var kaelSID *string
+	if claims.SessionID != "" {
+		sid := claims.SessionID
+		kaelSID = &sid
+	}
+	var refreshHash *string
+	if tokens.RefreshToken != "" {
+		h := hashToken(tokens.RefreshToken)
+		refreshHash = &h
+	}
+
+	result, err := s.createSession(ctx, user, MethodKael, kaelSID, refreshHash, kaelSessionTTL, meta)
+	if err != nil {
+		return nil, err
+	}
+	result.RefreshToken = tokens.RefreshToken
+	return result, nil
+}
+
+// LoginWithBackupKey verifies a signed ATHENA BACKUP KEY PEM against Athena's
+// private key and the backup_keys table, then starts an Athena session.
+func (s *Service) LoginWithBackupKey(ctx context.Context, pemContent string, meta RequestMetadata) (*AuthResult, error) {
+	if !s.cfg.AllowsBackupKeyAuth() {
+		return nil, apperror.AuthDisabled(string(s.cfg.AuthMode()))
+	}
+
+	payload, fingerprint, err := s.signer.VerifyBackupKey(pemContent)
+	if err != nil {
+		return nil, apperror.Unauthorized("invalid_backup_key", err.Error())
+	}
+
+	record, err := s.repo.FindActiveBackupKeyByKeyID(ctx, payload.KeyID)
+	if errors.Is(err, ErrNotFound) {
+		return nil, apperror.Unauthorized("backup_key_revoked", "backup key is invalid, expired, or revoked")
+	}
+	if err != nil {
+		s.logger.Error("lookup backup key failed", "error", err)
+		return nil, apperror.Internal("failed to verify backup key")
+	}
+
+	if subtle.ConstantTimeCompare([]byte(record.Fingerprint), []byte(fingerprint)) != 1 || record.UserID != payload.UserID {
+		return nil, apperror.Unauthorized("invalid_backup_key", "backup key fingerprint mismatch")
+	}
+
+	user, err := s.repo.FindUserByID(ctx, record.UserID)
+	if errors.Is(err, ErrNotFound) {
+		return nil, apperror.Unauthorized("user_not_found", "user associated with backup key not found")
+	}
+	if err != nil {
+		s.logger.Error("lookup backup key user failed", "error", err)
+		return nil, apperror.Internal("failed to load user")
+	}
+	if !user.IsActive {
+		return nil, apperror.Forbidden("user_disabled", "this user account has been disabled")
+	}
+
+	_ = s.repo.TouchBackupKey(ctx, record.ID)
+	return s.createSession(ctx, user, MethodBackupKey, nil, nil, backupKeySessionTTL, meta)
+}
+
+// AuthenticateSession verifies the signed session cookie token and confirms the
+// session row is still active in PostgreSQL.
+func (s *Service) AuthenticateSession(ctx context.Context, rawToken string) (*AuthContext, error) {
+	if rawToken == "" {
+		return nil, apperror.Unauthorized("unauthenticated", "authentication required")
+	}
+
+	claims, err := s.signer.VerifySessionToken(rawToken)
+	if err != nil {
+		return nil, apperror.Unauthorized("invalid_session", "invalid or expired session")
+	}
+
+	sess, err := s.repo.FindActiveSessionByID(ctx, claims.SessionID)
+	if errors.Is(err, ErrNotFound) {
+		return nil, apperror.Unauthorized("session_revoked", "session has expired or been revoked")
+	}
+	if err != nil {
+		s.logger.Error("lookup active session failed", "error", err)
+		return nil, apperror.Internal("failed to load session")
+	}
+	if sess.UserID != claims.UserID {
+		return nil, apperror.Unauthorized("invalid_session", "session owner mismatch")
+	}
+
+	user, err := s.repo.FindUserByID(ctx, sess.UserID)
+	if errors.Is(err, ErrNotFound) {
+		return nil, apperror.Unauthorized("unauthenticated", "user not found")
+	}
+	if err != nil {
+		s.logger.Error("lookup session user failed", "error", err)
+		return nil, apperror.Internal("failed to load user")
+	}
+	if !user.IsActive {
+		return nil, apperror.Forbidden("user_disabled", "this user account has been disabled")
+	}
+
+	_ = s.repo.TouchSession(ctx, sess.ID)
+	return &AuthContext{User: *user, Session: *sess}, nil
+}
+
+// RefreshSession rotates a Kael session's single-use refresh token.
+func (s *Service) RefreshSession(ctx context.Context, rawSessionToken, currentRefreshToken string) (*RefreshResponse, string, error) {
+	authCtx, err := s.AuthenticateSession(ctx, rawSessionToken)
+	if err != nil {
+		return nil, "", err
+	}
+	if authCtx.Session.AuthMethod != MethodKael {
+		return nil, "", apperror.BadRequest("refresh_not_supported", "refresh is only available for Kael sessions")
+	}
+	if s.kael == nil {
+		return nil, "", apperror.ServiceUnavailable("kael_not_configured", "Kael OIDC authentication is not configured")
+	}
+	if currentRefreshToken == "" {
+		return nil, "", apperror.BadRequest("missing_refresh_token", "refresh token is required")
+	}
+	if authCtx.Session.RefreshTokenHash == nil ||
+		subtle.ConstantTimeCompare([]byte(*authCtx.Session.RefreshTokenHash), []byte(hashToken(currentRefreshToken))) != 1 {
+		return nil, "", apperror.Unauthorized("invalid_refresh_token", "refresh token does not match active session")
+	}
+
+	tokens, err := s.kael.RefreshToken(ctx, currentRefreshToken)
+	if err != nil {
+		s.logger.Warn("kael refresh failed", "error", err)
+		return nil, "", apperror.Unauthorized("refresh_failed", "failed to refresh session with Kael")
+	}
+
+	newExpiresAt := time.Now().UTC().Add(kaelSessionTTL)
+	if err := s.repo.RotateSessionRefreshToken(ctx, authCtx.Session.ID, hashToken(tokens.RefreshToken), newExpiresAt); err != nil {
+		s.logger.Error("rotate session refresh token failed", "error", err)
+		return nil, "", apperror.Internal("failed to persist refreshed session")
+	}
+
+	return &RefreshResponse{Refreshed: true, ExpiresAt: newExpiresAt}, tokens.RefreshToken, nil
+}
+
+// Logout revokes the current session and returns an optional Kael logout URL.
+func (s *Service) Logout(ctx context.Context, rawSessionToken string) (*LogoutResponse, error) {
+	resp := &LogoutResponse{LoggedOut: true}
+	if rawSessionToken == "" {
+		return resp, nil
+	}
+
+	claims, err := s.signer.VerifySessionToken(rawSessionToken)
+	if err != nil {
+		return resp, nil
+	}
+
+	sess, err := s.repo.FindActiveSessionByID(ctx, claims.SessionID)
+	if err == nil && sess.AuthMethod == MethodKael && s.kael != nil {
+		resp.LogoutURL = s.kael.LogoutURL()
+	}
+
+	if err := s.repo.RevokeSession(ctx, claims.SessionID); err != nil {
+		s.logger.Error("revoke session failed", "error", err)
+		return nil, apperror.Internal("failed to revoke session")
+	}
+	return resp, nil
+}
+
+// HandleBackchannelLogout verifies Kael's logout+jwt and revokes matching sessions.
+func (s *Service) HandleBackchannelLogout(ctx context.Context, logoutToken string) error {
+	if s.kael == nil {
+		return apperror.ServiceUnavailable("kael_not_configured", "Kael OIDC authentication is not configured")
+	}
+	if logoutToken == "" {
+		return apperror.BadRequest("missing_logout_token", "logout_token is required")
+	}
+
+	claims, err := s.kael.VerifyLogoutToken(ctx, logoutToken)
+	if err != nil {
+		s.logger.Warn("invalid backchannel logout token", "error", err)
+		return apperror.Unauthorized("invalid_logout_token", "invalid back-channel logout token")
+	}
+
+	if claims.SessionID != "" {
+		if err := s.repo.RevokeSessionsByKaelSID(ctx, claims.SessionID); err != nil {
+			s.logger.Error("revoke sessions by kael sid failed", "error", err)
+			return apperror.Internal("failed to revoke sessions")
+		}
+		return nil
+	}
+	if err := s.repo.RevokeSessionsByKaelSub(ctx, claims.Subject); err != nil {
+		s.logger.Error("revoke sessions by kael sub failed", "error", err)
+		return apperror.Internal("failed to revoke sessions")
+	}
+	return nil
+}
+
+// IssueBackupKey generates a new signed backup PEM key for the given user.
+func (s *Service) IssueBackupKey(ctx context.Context, userID string, req CreateBackupKeyRequest) (*CreateBackupKeyResponse, error) {
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return nil, apperror.BadRequest("invalid_name", "key name is required")
+	}
+
+	var expiresAt *time.Time
+	if raw := strings.TrimSpace(req.ExpiresIn); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d <= 0 {
+			return nil, apperror.BadRequest("invalid_expires_in", "expires_in must be a positive duration like 720h")
+		}
+		t := time.Now().UTC().Add(d)
+		expiresAt = &t
+	}
+
+	keyID, fingerprint, pemStr, err := s.signer.IssueBackupKey(userID, expiresAt)
+	if err != nil {
+		s.logger.Error("issue backup key failed", "error", err)
+		return nil, apperror.Internal("failed to generate backup key")
+	}
+
+	record, err := s.repo.CreateBackupKey(ctx, &BackupKey{
+		UserID:      userID,
+		Name:        name,
+		KeyID:       keyID,
+		Fingerprint: fingerprint,
+		ExpiresAt:   expiresAt,
+	})
+	if err != nil {
+		s.logger.Error("persist backup key failed", "error", err)
+		return nil, apperror.Internal("failed to save backup key")
+	}
+
+	return &CreateBackupKeyResponse{Key: *record, PEM: pemStr}, nil
+}
+
+// ListBackupKeys lists backup keys owned by userID.
+func (s *Service) ListBackupKeys(ctx context.Context, userID string) ([]BackupKey, error) {
+	keys, err := s.repo.ListBackupKeysByUser(ctx, userID)
+	if err != nil {
+		s.logger.Error("list backup keys failed", "error", err)
+		return nil, apperror.Internal("failed to list backup keys")
+	}
+	return keys, nil
+}
+
+// RevokeBackupKey revokes a backup key owned by userID.
+func (s *Service) RevokeBackupKey(ctx context.Context, keyID, userID string) error {
+	if strings.TrimSpace(keyID) == "" {
+		return apperror.BadRequest("invalid_key_id", "key id is required")
+	}
+	err := s.repo.RevokeBackupKey(ctx, keyID, userID)
+	if errors.Is(err, ErrNotFound) {
+		return apperror.NotFound("backup_key_not_found", "backup key not found or already revoked")
+	}
+	if err != nil {
+		s.logger.Error("revoke backup key failed", "error", err)
+		return apperror.Internal("failed to revoke backup key")
+	}
+	return nil
+}
+
+func (s *Service) upsertKaelUser(ctx context.Context, claims *KaelIDClaims) (*User, error) {
+	// 1. Always match on immutable Kael sub first.
+	user, err := s.repo.FindUserByKaelSub(ctx, claims.Subject)
+	if err == nil {
+		updated, err := s.repo.UpdateKaelUserProfile(ctx, user.ID, claims)
+		if err != nil {
+			s.logger.Error("update kael user failed", "error", err)
+			return nil, apperror.Internal("failed to update user profile")
+		}
+		return updated, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		s.logger.Error("find user by kael sub failed", "error", err)
+		return nil, apperror.Internal("failed to lookup user")
+	}
+
+	// 2. Auto-link an existing local user ONLY when email_verified is true.
+	if claims.Email != "" && claims.EmailVerified {
+		existing, err := s.repo.FindUserByEmail(ctx, claims.Email)
+		if err == nil {
+			if existing.KaelSub != nil && *existing.KaelSub != claims.Subject {
+				return nil, apperror.Forbidden("email_conflict", "email is already linked to another Kael account")
+			}
+			linked, err := s.repo.LinkAndUpdateKaelUser(ctx, existing.ID, claims)
+			if err != nil {
+				s.logger.Error("link kael user failed", "error", err)
+				return nil, apperror.Internal("failed to link user account")
+			}
+			return linked, nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			s.logger.Error("find user by email failed", "error", err)
+			return nil, apperror.Internal("failed to lookup user by email")
+		}
+	}
+
+	if claims.Email == "" {
+		return nil, apperror.BadRequest("missing_email", "Kael ID token did not include an email claim")
+	}
+
+	created, err := s.repo.CreateKaelUser(ctx, claims)
+	if err != nil {
+		s.logger.Error("create kael user failed", "error", err)
+		return nil, apperror.Internal("failed to create user")
+	}
+	return created, nil
+}
+
+func (s *Service) createSession(
+	ctx context.Context,
+	user *User,
+	method AuthMethod,
+	kaelSID *string,
+	refreshHash *string,
+	ttl time.Duration,
+	meta RequestMetadata,
+) (*AuthResult, error) {
+	expiresAt := time.Now().UTC().Add(ttl)
+
+	var ipPtr, uaPtr *string
+	if meta.IPAddress != "" {
+		ip := meta.IPAddress
+		ipPtr = &ip
+	}
+	if meta.UserAgent != "" {
+		ua := meta.UserAgent
+		uaPtr = &ua
+	}
+
+	sess, err := s.repo.CreateSession(ctx, &Session{
+		UserID:           user.ID,
+		KaelSID:          kaelSID,
+		RefreshTokenHash: refreshHash,
+		AuthMethod:       method,
+		IPAddress:        ipPtr,
+		UserAgent:        uaPtr,
+		ExpiresAt:        expiresAt,
+	})
+	if err != nil {
+		s.logger.Error("create session failed", "error", err)
+		return nil, apperror.Internal("failed to create session")
+	}
+
+	token, err := s.signer.SignSessionToken(sess.ID, user.ID, expiresAt)
+	if err != nil {
+		s.logger.Error("sign session token failed", "error", err)
+		return nil, apperror.Internal("failed to sign session token")
+	}
+
+	return &AuthResult{
+		User:         *user,
+		SessionID:    sess.ID,
+		AuthMethod:   string(method),
+		ExpiresAt:    expiresAt,
+		SessionToken: token,
+	}, nil
+}

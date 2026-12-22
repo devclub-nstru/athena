@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/devclub-nstru/athena/internal/application"
+	"github.com/devclub-nstru/athena/internal/auth"
 	"github.com/devclub-nstru/athena/internal/config"
 	"github.com/devclub-nstru/athena/internal/database"
 	"github.com/devclub-nstru/athena/internal/router"
@@ -28,7 +29,24 @@ func New(ctx context.Context) (*application.App, *http.Server, error) {
 		return nil, nil, fmt.Errorf("connect database: %w", err)
 	}
 
-	app := application.New(cfg, logger, db)
+	var authSvc *auth.Service
+	if cfg.Auth.HasPrivateKey() {
+		signer, err := auth.LoadKeySigner(cfg.Auth.PrivateKeyPath)
+		if err != nil {
+			db.Close()
+			return nil, nil, fmt.Errorf("load auth private key: %w", err)
+		}
+		repo := auth.NewPostgresRepository(db.Pool)
+		authSvc = auth.NewService(cfg, repo, signer, logger)
+	}
+
+	logger.Info("auth mode initialized",
+		"mode", cfg.AuthMode(),
+		"backup_key", cfg.AllowsBackupKeyAuth(),
+		"kael", cfg.AllowsKaelAuth(),
+	)
+
+	app := application.New(cfg, logger, db, authSvc)
 	handler := router.New(app)
 
 	srv := &http.Server{
