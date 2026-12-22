@@ -7,7 +7,6 @@ import (
 	"github.com/devclub-nstru/athena/internal/application"
 	"github.com/devclub-nstru/athena/internal/audit"
 	"github.com/devclub-nstru/athena/internal/auth"
-	"github.com/devclub-nstru/athena/internal/dockerhub"
 	"github.com/devclub-nstru/athena/internal/health"
 	"github.com/devclub-nstru/athena/internal/infraops"
 	"github.com/devclub-nstru/athena/internal/infraspec"
@@ -61,12 +60,14 @@ func New(app *application.App) *chi.Mux {
 						Get("/api/telemetry/overview", telHandler.Overview)
 				}
 
+				if app.DockerHub != nil {
+					authed.With(auth.RequireRole(auth.RoleDeveloper, auth.RoleAdmin)).
+						Get("/api/dockerhub/search", app.DockerHub.SearchHandler)
+					authed.With(auth.RequireRole(auth.RoleDeveloper, auth.RoleAdmin)).
+						Get("/api/dockerhub/tags", app.DockerHub.TagsHandler)
+				}
+
 				if app.Workloads != nil {
-					hubClient := dockerhub.NewClient()
-					authed.With(auth.RequireRole(auth.RoleDeveloper, auth.RoleAdmin)).
-						Get("/api/dockerhub/search", hubClient.SearchHandler)
-					authed.With(auth.RequireRole(auth.RoleDeveloper, auth.RoleAdmin)).
-						Get("/api/dockerhub/tags", hubClient.TagsHandler)
 					authed.Get("/api/infra/specs", infraspec.ListHandler)
 					authed.Mount("/api/projects", workload.ProjectRoutes(app.Workloads))
 					authed.Route("/api/workloads", func(wr chi.Router) {
@@ -94,6 +95,8 @@ func New(app *application.App) *chi.Mux {
 			protected.With(rl).HandleFunc("/api/auth/*", noop)
 			protected.With(rl).HandleFunc("/api/audit/*", noop)
 			protected.With(rl).HandleFunc("/api/telemetry/*", noop)
+			protected.With(rl).HandleFunc("/api/dockerhub/*", noop)
+			protected.With(rl).HandleFunc("/api/infra/*", noop)
 			protected.With(rl).HandleFunc("/api/projects/*", noop)
 			protected.With(rl).HandleFunc("/api/workloads/*", noop)
 		}

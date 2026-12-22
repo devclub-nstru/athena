@@ -363,6 +363,7 @@ func (s *Service) RefreshSession(ctx context.Context, rawSessionToken, cookieDev
 		s.logger.Error("rotate session refresh token failed", "error", err)
 		return nil, "", apperror.Internal("failed to persist refreshed session")
 	}
+	s.cache.delete(authCtx.Session.ID)
 
 	return &RefreshResponse{Refreshed: true, ExpiresAt: newExpiresAt}, tokens.RefreshToken, nil
 }
@@ -430,6 +431,7 @@ func (s *Service) HandleBackchannelLogout(ctx context.Context, logoutToken strin
 		})
 		return nil
 	}
+	s.cache.deleteByKaelSub(claims.Subject)
 	if err := s.repo.RevokeSessionsByKaelSub(ctx, claims.Subject); err != nil {
 		s.logger.Error("revoke sessions by kael sub failed", "error", err)
 		return apperror.Internal("failed to revoke sessions")

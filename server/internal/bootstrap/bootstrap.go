@@ -13,6 +13,7 @@ import (
 	"github.com/devclub-nstru/athena/internal/config"
 	"github.com/devclub-nstru/athena/internal/crypto"
 	"github.com/devclub-nstru/athena/internal/database"
+	"github.com/devclub-nstru/athena/internal/dockerhub"
 	"github.com/devclub-nstru/athena/internal/infraops"
 	"github.com/devclub-nstru/athena/internal/ratelimit"
 	"github.com/devclub-nstru/athena/internal/router"
@@ -79,6 +80,7 @@ func New(ctx context.Context) (*application.App, *http.Server, error) {
 	}
 
 	telemetryCollector := telemetry.NewCollector(dockerClient, telemetry.DefaultSampleInterval, logger)
+	hubClient := dockerhub.NewClient()
 
 	workloadRepo := workload.NewPostgresRepository(db.Pool)
 	workloadSvc := workload.NewService(workloadRepo, cipher, auditSvc, logger)
@@ -100,7 +102,7 @@ func New(ctx context.Context) (*application.App, *http.Server, error) {
 		IdleTTL:    cfg.RateLimit.IdleTTL,
 	})
 
-	app := application.New(cfg, logger, db, authSvc, auditSvc, dockerClient, telemetryCollector, workloadSvc, infraOps, ctrl, unauthLimiter, authLimiter)
+	app := application.New(cfg, logger, db, authSvc, auditSvc, dockerClient, telemetryCollector, hubClient, workloadSvc, infraOps, ctrl, unauthLimiter, authLimiter)
 	handler := router.New(app)
 
 	srv := &http.Server{

@@ -7,6 +7,7 @@ import (
 	"github.com/devclub-nstru/athena/internal/auth"
 	"github.com/devclub-nstru/athena/internal/config"
 	"github.com/devclub-nstru/athena/internal/database"
+	"github.com/devclub-nstru/athena/internal/dockerhub"
 	"github.com/devclub-nstru/athena/internal/infraops"
 	"github.com/devclub-nstru/athena/internal/ratelimit"
 	"github.com/devclub-nstru/athena/internal/runtime"
@@ -25,6 +26,7 @@ type App struct {
 	Audit         *audit.Service
 	Runtime       runtime.Runtime
 	Telemetry     *telemetry.Collector
+	DockerHub     *dockerhub.Client
 	Workloads     *workload.Service
 	InfraOps      *infraops.Bundle
 	Scheduler     *scheduler.Controller
@@ -41,6 +43,7 @@ func New(
 	auditSvc *audit.Service,
 	rt runtime.Runtime,
 	tel *telemetry.Collector,
+	hub *dockerhub.Client,
 	workloadSvc *workload.Service,
 	infraOps *infraops.Bundle,
 	ctrl *scheduler.Controller,
@@ -55,6 +58,7 @@ func New(
 		Audit:         auditSvc,
 		Runtime:       rt,
 		Telemetry:     tel,
+		DockerHub:     hub,
 		Workloads:     workloadSvc,
 		InfraOps:      infraOps,
 		Scheduler:     ctrl,
