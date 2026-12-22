@@ -11,6 +11,7 @@ type AuthResult struct {
 	ExpiresAt    time.Time `json:"expires_at"`
 	SessionToken string    `json:"-"`
 	RefreshToken string    `json:"-"`
+	DeviceID     string    `json:"-"`
 }
 
 // BackupKeyLoginRequest is the JSON payload for POST /api/auth/key/login.
@@ -80,6 +81,11 @@ type UserListResponse struct {
 type SessionResponse struct {
 	ID         string     `json:"id"`
 	AuthMethod AuthMethod `json:"auth_method"`
+	DeviceID   *string    `json:"device_id,omitempty"`
+	DeviceName string     `json:"device_name,omitempty"`
+	DeviceType string     `json:"device_type,omitempty"`
+	Browser    string     `json:"browser,omitempty"`
+	OS         string     `json:"os,omitempty"`
 	IPAddress  *string    `json:"ip_address,omitempty"`
 	UserAgent  *string    `json:"user_agent,omitempty"`
 	IsCurrent  bool       `json:"is_current"`

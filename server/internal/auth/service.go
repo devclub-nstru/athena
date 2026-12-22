@@ -157,9 +157,11 @@ func (s *Service) LoginWithBackupKey(ctx context.Context, pemContent string, met
 	return s.createSession(ctx, user, MethodBackupKey, nil, nil, backupKeySessionTTL, meta)
 }
 
-// AuthenticateSession verifies the signed session cookie token and confirms the
-// session row is still active in PostgreSQL.
-func (s *Service) AuthenticateSession(ctx context.Context, rawToken string) (*AuthContext, error) {
+// AuthenticateSession verifies the signed session cookie token, confirms the
+// session row is still active in PostgreSQL, and strictly enforces that the
+// athena_device_id cookie matches both the JWT claim and the DB session row.
+// On any device mismatch, the session is immediately revoked in PostgreSQL.
+func (s *Service) AuthenticateSession(ctx context.Context, rawToken, cookieDeviceID string) (*AuthContext, error) {
 	if rawToken == "" {
 		return nil, apperror.Unauthorized("unauthenticated", "authentication required")
 	}
@@ -178,7 +180,26 @@ func (s *Service) AuthenticateSession(ctx context.Context, rawToken string) (*Au
 		return nil, apperror.Internal("failed to load session")
 	}
 	if sess.UserID != claims.UserID {
+		_ = s.repo.RevokeSession(ctx, sess.ID)
 		return nil, apperror.Unauthorized("invalid_session", "session owner mismatch")
+	}
+
+	// Strict device binding: cookie, signed JWT claim, and DB column must all match.
+	cookieDeviceID = strings.TrimSpace(cookieDeviceID)
+	dbDeviceID := ""
+	if sess.DeviceID != nil {
+		dbDeviceID = *sess.DeviceID
+	}
+	if cookieDeviceID == "" ||
+		claims.DeviceID == "" ||
+		subtle.ConstantTimeCompare([]byte(cookieDeviceID), []byte(claims.DeviceID)) != 1 ||
+		(dbDeviceID != "" && subtle.ConstantTimeCompare([]byte(cookieDeviceID), []byte(dbDeviceID)) != 1) {
+		s.logger.Warn("device id mismatch; revoking session",
+			"session_id", sess.ID,
+			"user_id", sess.UserID,
+		)
+		_ = s.repo.RevokeSession(ctx, sess.ID)
+		return nil, apperror.Unauthorized("device_mismatch", "device verification failed; session revoked")
 	}
 
 	user, err := s.repo.FindUserByID(ctx, sess.UserID)
@@ -198,8 +219,8 @@ func (s *Service) AuthenticateSession(ctx context.Context, rawToken string) (*Au
 }
 
 // RefreshSession rotates a Kael session's single-use refresh token.
-func (s *Service) RefreshSession(ctx context.Context, rawSessionToken, currentRefreshToken string) (*RefreshResponse, string, error) {
-	authCtx, err := s.AuthenticateSession(ctx, rawSessionToken)
+func (s *Service) RefreshSession(ctx context.Context, rawSessionToken, cookieDeviceID, currentRefreshToken string) (*RefreshResponse, string, error) {
+	authCtx, err := s.AuthenticateSession(ctx, rawSessionToken, cookieDeviceID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -504,6 +525,11 @@ func (s *Service) ListUserSessions(ctx context.Context, userID, currentSessionID
 		out = append(out, SessionResponse{
 			ID:         sess.ID,
 			AuthMethod: sess.AuthMethod,
+			DeviceID:   sess.DeviceID,
+			DeviceName: sess.DeviceName,
+			DeviceType: sess.DeviceType,
+			Browser:    sess.Browser,
+			OS:         sess.OS,
 			IPAddress:  sess.IPAddress,
 			UserAgent:  sess.UserAgent,
 			IsCurrent:  currentSessionID != "" && sess.ID == currentSessionID,
@@ -606,7 +632,7 @@ func (s *Service) createSession(
 ) (*AuthResult, error) {
 	expiresAt := time.Now().UTC().Add(ttl)
 
-	var ipPtr, uaPtr *string
+	var ipPtr, uaPtr, deviceIDPtr *string
 	if meta.IPAddress != "" {
 		ip := meta.IPAddress
 		ipPtr = &ip
@@ -616,11 +642,29 @@ func (s *Service) createSession(
 		uaPtr = &ua
 	}
 
+	deviceID := strings.TrimSpace(meta.DeviceID)
+	if deviceID == "" {
+		generated, err := newDeviceID()
+		if err != nil {
+			s.logger.Error("generate device id failed", "error", err)
+			return nil, apperror.Internal("failed to generate device identifier")
+		}
+		deviceID = generated
+	}
+	deviceIDPtr = &deviceID
+
+	device := ParseUserAgent(meta.UserAgent)
+
 	sess, err := s.repo.CreateSession(ctx, &Session{
 		UserID:           user.ID,
 		KaelSID:          kaelSID,
 		RefreshTokenHash: refreshHash,
 		AuthMethod:       method,
+		DeviceID:         deviceIDPtr,
+		DeviceName:       device.Name,
+		DeviceType:       device.Type,
+		Browser:          device.Browser,
+		OS:               device.OS,
 		IPAddress:        ipPtr,
 		UserAgent:        uaPtr,
 		ExpiresAt:        expiresAt,
@@ -630,7 +674,7 @@ func (s *Service) createSession(
 		return nil, apperror.Internal("failed to create session")
 	}
 
-	token, err := s.signer.SignSessionToken(sess.ID, user.ID, expiresAt)
+	token, err := s.signer.SignSessionToken(sess.ID, user.ID, deviceID, expiresAt)
 	if err != nil {
 		s.logger.Error("sign session token failed", "error", err)
 		return nil, apperror.Internal("failed to sign session token")
@@ -642,5 +686,6 @@ func (s *Service) createSession(
 		AuthMethod:   string(method),
 		ExpiresAt:    expiresAt,
 		SessionToken: token,
+		DeviceID:     deviceID,
 	}, nil
 }

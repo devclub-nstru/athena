@@ -55,7 +55,7 @@ func TestSessionTokenSignAndVerify(t *testing.T) {
 	signer := newTestSigner(t)
 	exp := time.Now().UTC().Add(time.Hour)
 
-	tok, err := signer.SignSessionToken("sess-1", "user-1", exp)
+	tok, err := signer.SignSessionToken("sess-1", "user-1", "dev-1", exp)
 	if err != nil {
 		t.Fatalf("SignSessionToken() error = %v", err)
 	}
@@ -63,7 +63,7 @@ func TestSessionTokenSignAndVerify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifySessionToken() error = %v", err)
 	}
-	if claims.SessionID != "sess-1" || claims.UserID != "user-1" {
+	if claims.SessionID != "sess-1" || claims.UserID != "user-1" || claims.DeviceID != "dev-1" {
 		t.Fatalf("unexpected claims: %+v", claims)
 	}
 
@@ -88,7 +88,7 @@ func TestMultiKeyRotation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IssueBackupKey(old) error = %v", err)
 	}
-	oldTok, err := oldSigner.SignSessionToken("sess-old", "user-1", exp)
+	oldTok, err := oldSigner.SignSessionToken("sess-old", "user-1", "dev-1", exp)
 	if err != nil {
 		t.Fatalf("SignSessionToken(old) error = %v", err)
 	}
@@ -114,7 +114,7 @@ func TestMultiKeyRotation(t *testing.T) {
 	}
 
 	// New tokens are signed with the new active key ID.
-	newTok, err := newSigner.SignSessionToken("sess-new", "user-1", exp)
+	newTok, err := newSigner.SignSessionToken("sess-new", "user-1", "dev-1", exp)
 	if err != nil {
 		t.Fatalf("SignSessionToken(new) error = %v", err)
 	}

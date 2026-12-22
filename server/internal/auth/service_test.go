@@ -318,3 +318,81 @@ func TestSessionManagementAndCleanup(t *testing.T) {
 		t.Fatalf("expected 1 deleted session, got %d", deleted)
 	}
 }
+
+func TestParseUserAgent(t *testing.T) {
+	cases := []struct {
+		ua       string
+		wantName string
+		wantType string
+	}{
+		{
+			ua:       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+			wantName: "Chrome 131 on macOS",
+			wantType: "desktop",
+		},
+		{
+			ua:       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+			wantName: "Safari 18 on iOS",
+			wantType: "mobile",
+		},
+		{
+			ua:       "curl/8.7.1",
+			wantName: "curl 8",
+			wantType: "cli",
+		},
+		{
+			ua:       "",
+			wantName: "Unknown Device",
+			wantType: "unknown",
+		},
+	}
+	for _, tc := range cases {
+		got := ParseUserAgent(tc.ua)
+		if got.Name != tc.wantName || got.Type != tc.wantType {
+			t.Errorf("ParseUserAgent(%q) = (%q, %q), want (%q, %q)", tc.ua, got.Name, got.Type, tc.wantName, tc.wantType)
+		}
+	}
+}
+
+func TestDeviceMismatchRevokesSession(t *testing.T) {
+	ctx := context.Background()
+	svc, repo := newTestService(t)
+
+	user, err := repo.CreateAdminUser(ctx, "devcheck@example.com", "Dev Check")
+	if err != nil {
+		t.Fatalf("CreateAdminUser() error = %v", err)
+	}
+
+	devID := "device-abc"
+	expires := time.Now().UTC().Add(time.Hour)
+	repo.sessions["sess-dev"] = &Session{
+		ID:         "sess-dev",
+		UserID:     user.ID,
+		AuthMethod: MethodBackupKey,
+		DeviceID:   &devID,
+		ExpiresAt:  expires,
+	}
+
+	tok, err := svc.signer.SignSessionToken("sess-dev", user.ID, devID, expires)
+	if err != nil {
+		t.Fatalf("SignSessionToken() error = %v", err)
+	}
+
+	// Matching device cookie succeeds.
+	if _, err := svc.AuthenticateSession(ctx, tok, devID); err != nil {
+		t.Fatalf("AuthenticateSession(matching) error = %v", err)
+	}
+
+	// Mismatched device cookie fails AND revokes the session.
+	if _, err := svc.AuthenticateSession(ctx, tok, "wrong-device"); err == nil {
+		t.Fatal("expected error for mismatched device id")
+	}
+	if repo.sessions["sess-dev"].RevokedAt == nil {
+		t.Fatal("expected session to be revoked on device mismatch")
+	}
+
+	// Even presenting the original matching cookie afterwards must now fail.
+	if _, err := svc.AuthenticateSession(ctx, tok, devID); err == nil {
+		t.Fatal("expected revoked session to fail even with original device id")
+	}
+}

@@ -53,6 +53,11 @@ type Session struct {
 	KaelSID          *string    `json:"kael_sid,omitempty"`
 	RefreshTokenHash *string    `json:"-"`
 	AuthMethod       AuthMethod `json:"auth_method"`
+	DeviceID         *string    `json:"device_id,omitempty"`
+	DeviceName       string     `json:"device_name,omitempty"`
+	DeviceType       string     `json:"device_type,omitempty"`
+	Browser          string     `json:"browser,omitempty"`
+	OS               string     `json:"os,omitempty"`
 	IPAddress        *string    `json:"ip_address,omitempty"`
 	UserAgent        *string    `json:"user_agent,omitempty"`
 	ExpiresAt        time.Time  `json:"expires_at"`
@@ -78,6 +83,7 @@ type BackupKey struct {
 type RequestMetadata struct {
 	IPAddress string
 	UserAgent string
+	DeviceID  string
 }
 
 // AuthContext carries the authenticated user and session attached to a request.

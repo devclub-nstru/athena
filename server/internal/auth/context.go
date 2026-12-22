@@ -30,18 +30,21 @@ func UserIDFromRequest(r *http.Request) string {
 	return ac.User.ID
 }
 
-// RequireAuth verifies the athena_session cookie and attaches AuthContext to
-// the request context.
+// RequireAuth verifies the athena_session and athena_device_id cookies,
+// enforces device binding (revoking the session and clearing cookies on
+// mismatch), and attaches AuthContext to the request context.
 func RequireAuth(svc *Service) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			cookie, err := r.Cookie(sessionCookieName)
-			if err != nil || cookie.Value == "" {
+			sessCookie, err := r.Cookie(sessionCookieName)
+			if err != nil || sessCookie.Value == "" {
 				response.Error(w, apperror.Unauthorized("unauthenticated", "authentication required"))
 				return
 			}
-			ac, err := svc.AuthenticateSession(r.Context(), cookie.Value)
+			deviceID := readCookie(r, deviceCookieName)
+			ac, err := svc.AuthenticateSession(r.Context(), sessCookie.Value, deviceID)
 			if err != nil {
+				clearAuthCookies(w, svc.IsProduction())
 				response.Error(w, err)
 				return
 			}

@@ -41,6 +41,7 @@ type SessionClaims struct {
 	SignerKeyID string `json:"skid,omitempty"`
 	SessionID   string `json:"sid"`
 	UserID      string `json:"sub"`
+	DeviceID    string `json:"did"`
 	IssuedAt    int64  `json:"iat"`
 	ExpiresAt   int64  `json:"exp"`
 }
@@ -186,14 +187,15 @@ func (s *KeySigner) VerifyBackupKey(pemInput string) (*BackupKeyPayload, string,
 	return &payload, hex.EncodeToString(sum[:]), nil
 }
 
-// SignSessionToken signs a compact Ed25519 session token using the active key.
-func (s *KeySigner) SignSessionToken(sessionID, userID string, expiresAt time.Time) (string, error) {
+// SignSessionToken signs a compact Ed25519 session token bound to deviceID.
+func (s *KeySigner) SignSessionToken(sessionID, userID, deviceID string, expiresAt time.Time) (string, error) {
 	now := time.Now().UTC().Unix()
 	claims := SessionClaims{
 		Typ:         sessionTokenTyp,
 		SignerKeyID: s.activeKID,
 		SessionID:   sessionID,
 		UserID:      userID,
+		DeviceID:    deviceID,
 		IssuedAt:    now,
 		ExpiresAt:   expiresAt.UTC().Unix(),
 	}

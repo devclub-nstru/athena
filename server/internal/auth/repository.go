@@ -205,15 +205,26 @@ func (r *PostgresRepository) UpdateKaelUserProfile(ctx context.Context, userID s
 
 func (r *PostgresRepository) CreateSession(ctx context.Context, s *Session) (*Session, error) {
 	const q = `
-		INSERT INTO sessions (user_id, kael_sid, refresh_token_hash, auth_method, ip_address, user_agent, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		RETURNING id, user_id, kael_sid, refresh_token_hash, auth_method, ip_address, user_agent, expires_at, revoked_at, created_at, last_used_at
+		INSERT INTO sessions (
+			user_id, kael_sid, refresh_token_hash, auth_method,
+			device_id, device_name, device_type, browser, os,
+			ip_address, user_agent, expires_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		RETURNING id, user_id, kael_sid, refresh_token_hash, auth_method,
+		          device_id, device_name, device_type, browser, os,
+		          ip_address, user_agent, expires_at, revoked_at, created_at, last_used_at
 	`
 	return scanSession(r.pool.QueryRow(ctx, q,
 		s.UserID,
 		s.KaelSID,
 		s.RefreshTokenHash,
 		string(s.AuthMethod),
+		s.DeviceID,
+		s.DeviceName,
+		s.DeviceType,
+		s.Browser,
+		s.OS,
 		s.IPAddress,
 		s.UserAgent,
 		s.ExpiresAt,
@@ -222,7 +233,9 @@ func (r *PostgresRepository) CreateSession(ctx context.Context, s *Session) (*Se
 
 func (r *PostgresRepository) FindActiveSessionByID(ctx context.Context, id string) (*Session, error) {
 	const q = `
-		SELECT id, user_id, kael_sid, refresh_token_hash, auth_method, ip_address, user_agent, expires_at, revoked_at, created_at, last_used_at
+		SELECT id, user_id, kael_sid, refresh_token_hash, auth_method,
+		       device_id, device_name, device_type, browser, os,
+		       ip_address, user_agent, expires_at, revoked_at, created_at, last_used_at
 		FROM sessions
 		WHERE id = $1
 		  AND revoked_at IS NULL
@@ -233,7 +246,9 @@ func (r *PostgresRepository) FindActiveSessionByID(ctx context.Context, id strin
 
 func (r *PostgresRepository) ListActiveSessionsByUser(ctx context.Context, userID string) ([]Session, error) {
 	const q = `
-		SELECT id, user_id, kael_sid, refresh_token_hash, auth_method, ip_address, user_agent, expires_at, revoked_at, created_at, last_used_at
+		SELECT id, user_id, kael_sid, refresh_token_hash, auth_method,
+		       device_id, device_name, device_type, browser, os,
+		       ip_address, user_agent, expires_at, revoked_at, created_at, last_used_at
 		FROM sessions
 		WHERE user_id = $1
 		  AND revoked_at IS NULL
@@ -484,6 +499,11 @@ func scanSession(row pgx.Row) (*Session, error) {
 		&s.KaelSID,
 		&s.RefreshTokenHash,
 		&method,
+		&s.DeviceID,
+		&s.DeviceName,
+		&s.DeviceType,
+		&s.Browser,
+		&s.OS,
 		&s.IPAddress,
 		&s.UserAgent,
 		&s.ExpiresAt,

@@ -14,11 +14,13 @@ import (
 
 const (
 	sessionCookieName      = "athena_session"
+	deviceCookieName       = "athena_device_id"
 	kaelRefreshCookieName  = "kael_refresh"
 	kaelStateCookieName    = "kael_state"
 	kaelNonceCookieName    = "kael_nonce"
 	kaelVerifierCookieName = "kael_verifier"
 	pkceCookieTTL          = 10 * time.Minute
+	deviceCookieTTL        = 365 * 24 * time.Hour
 	maxBackupKeyUploadSize = 64 << 10 // 64 KiB
 )
 
@@ -109,9 +111,11 @@ func (h *Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 	resp, newRefresh, err := h.svc.RefreshSession(
 		r.Context(),
 		readCookie(r, sessionCookieName),
+		readCookie(r, deviceCookieName),
 		readCookie(r, kaelRefreshCookieName),
 	)
 	if err != nil {
+		clearAuthCookies(w, h.svc.IsProduction())
 		response.Error(w, err)
 		return
 	}
@@ -220,8 +224,29 @@ func (h *Handler) setAuthCookies(w http.ResponseWriter, result *AuthResult) {
 		ttl = 0
 	}
 	h.setCookie(w, sessionCookieName, result.SessionToken, "/", ttl)
+	if result.DeviceID != "" {
+		h.setCookie(w, deviceCookieName, result.DeviceID, "/", deviceCookieTTL)
+	}
 	if result.RefreshToken != "" {
 		h.setCookie(w, kaelRefreshCookieName, result.RefreshToken, "/api/auth", ttl)
+	}
+}
+
+func clearAuthCookies(w http.ResponseWriter, secure bool) {
+	for _, c := range []struct{ name, path string }{
+		{sessionCookieName, "/"},
+		{deviceCookieName, "/"},
+		{kaelRefreshCookieName, "/api/auth"},
+	} {
+		http.SetCookie(w, &http.Cookie{
+			Name:     c.name,
+			Value:    "",
+			Path:     c.path,
+			HttpOnly: true,
+			Secure:   secure,
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   -1,
+		})
 	}
 }
 
@@ -261,6 +286,7 @@ func requestMeta(r *http.Request) RequestMetadata {
 	return RequestMetadata{
 		IPAddress: r.RemoteAddr,
 		UserAgent: r.UserAgent(),
+		DeviceID:  readCookie(r, deviceCookieName),
 	}
 }
 
