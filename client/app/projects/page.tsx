@@ -3,8 +3,8 @@
 import { Plus } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
-import { Sidebar } from "@/components/layout/sidebar";
+import { useState } from "react";
+import { AppShell } from "@/components/layout/app-shell";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -12,81 +12,24 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { CreateInfraModal } from "@/components/workloads/create-infra-modal";
 import { CreateProjectModal } from "@/components/workloads/create-project-modal";
 import { WorkloadStatusBadge } from "@/components/workloads/status-badge";
-import { getApiErrorMessage, isUnauthorizedError } from "@/lib/api";
-import {
-  useLogoutMutation,
-  useMeQuery,
-  useProjectsQuery,
-  useWorkloadsQuery,
-} from "@/lib/queries";
+import { getApiErrorMessage } from "@/lib/api";
+import { useProjectsQuery, useWorkloadsQuery } from "@/lib/queries";
 
-export default function ProjectsPage() {
+function ProjectsContent({ canEdit }: { canEdit: boolean }) {
   const router = useRouter();
-  const meQuery = useMeQuery();
-  const logoutMutation = useLogoutMutation();
-  const projectsQuery = useProjectsQuery(Boolean(meQuery.data));
-  const infraQuery = useWorkloadsQuery({ kind: "infra" }, Boolean(meQuery.data));
+  const projectsQuery = useProjectsQuery(true);
+  const infraQuery = useWorkloadsQuery({ kind: "infra" }, true);
 
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [newInfraOpen, setNewInfraOpen] = useState(false);
 
-  useEffect(() => {
-    if (meQuery.isError && isUnauthorizedError(meQuery.error)) {
-      router.replace("/login");
-    }
-  }, [meQuery.isError, meQuery.error, router]);
-
-  async function handleLogout() {
-    const res = await logoutMutation.mutateAsync();
-    if (res.logout_url) {
-      window.location.href = res.logout_url;
-      return;
-    }
-    router.replace("/login");
-  }
-
-  if (
-    meQuery.isLoading ||
-    (meQuery.isError && isUnauthorizedError(meQuery.error))
-  ) {
-    return (
-      <div className="flex min-h-screen bg-background">
-        <aside className="flex h-screen w-56 shrink-0 flex-col border-r border-border bg-surface p-3">
-          <Skeleton className="mb-6 h-5 w-20" />
-          <div className="flex-1 space-y-2">
-            <Skeleton className="h-8 w-full" />
-            <Skeleton className="h-8 w-full" />
-            <Skeleton className="h-8 w-full" />
-          </div>
-          <Skeleton className="h-10 w-full" />
-        </aside>
-        <main className="min-w-0 flex-1 space-y-4 px-8 py-8">
-          <Skeleton className="h-5 w-28" />
-          <Skeleton className="h-24 w-full" />
-          <Skeleton className="h-24 w-full" />
-        </main>
-      </div>
-    );
-  }
-
-  const user = meQuery.data?.user;
-  if (!user) return null;
-
-  const canEdit = user.role === "developer" || user.role === "admin";
   const projects = projectsQuery.data?.projects ?? [];
   const sharedInfra = (infraQuery.data?.workloads ?? []).filter(
     (w) => !w.project_id
   );
 
   return (
-    <div className="flex min-h-screen bg-background">
-      <Sidebar
-        user={user}
-        onLogout={handleLogout}
-        loggingOut={logoutMutation.isPending}
-      />
-
-      <main className="min-w-0 flex-1 space-y-8 px-8 py-8">
+    <>
         <section className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
@@ -220,7 +163,6 @@ export default function ProjectsPage() {
             </div>
           )}
         </section>
-      </main>
 
       <CreateProjectModal
         open={newProjectOpen}
@@ -232,6 +174,14 @@ export default function ProjectsPage() {
         onClose={() => setNewInfraOpen(false)}
         onCreated={(id) => router.push(`/workloads/${id}`)}
       />
-    </div>
+    </>
+  );
+}
+
+export default function ProjectsPage() {
+  return (
+    <AppShell mainClassName="min-w-0 flex-1 space-y-8 px-8 py-8">
+      {({ canEdit }) => <ProjectsContent canEdit={canEdit} />}
+    </AppShell>
   );
 }

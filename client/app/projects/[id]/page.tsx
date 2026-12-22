@@ -3,8 +3,8 @@
 import { ArrowLeft, Plus, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { Suspense, useEffect, useState } from "react";
-import { Sidebar } from "@/components/layout/sidebar";
+import { Suspense, useState } from "react";
+import { AppShell } from "@/components/layout/app-shell";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,11 +13,9 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { CreateWorkloadModal } from "@/components/workloads/create-workload-modal";
 import { ProjectGraph } from "@/components/workloads/project-graph";
 import { WorkloadStatusBadge } from "@/components/workloads/status-badge";
-import { getApiErrorMessage, isUnauthorizedError } from "@/lib/api";
+import { getApiErrorMessage } from "@/lib/api";
 import {
   useDeleteProjectMutation,
-  useLogoutMutation,
-  useMeQuery,
   useProjectDetailQuery,
   useSetProjectInfraMutation,
   useWorkloadsQuery,
@@ -25,18 +23,13 @@ import {
 
 type ViewMode = "list" | "graph";
 
-function ProjectDetailContent() {
+function ProjectDetailContent({ canEdit }: { canEdit: boolean }) {
   const params = useParams<{ id: string }>();
   const projectId = params.id;
   const router = useRouter();
 
-  const meQuery = useMeQuery();
-  const logoutMutation = useLogoutMutation();
-  const detailQuery = useProjectDetailQuery(projectId, Boolean(meQuery.data));
-  const sharedInfraCatalog = useWorkloadsQuery(
-    { kind: "infra" },
-    Boolean(meQuery.data)
-  );
+  const detailQuery = useProjectDetailQuery(projectId, true);
+  const sharedInfraCatalog = useWorkloadsQuery({ kind: "infra" }, true);
   const attachInfra = useSetProjectInfraMutation(projectId);
   const deleteProject = useDeleteProjectMutation();
 
@@ -44,60 +37,23 @@ function ProjectDetailContent() {
   const [newWorkloadOpen, setNewWorkloadOpen] = useState(false);
   const [selectedInfraId, setSelectedInfraId] = useState("");
 
-  useEffect(() => {
-    if (meQuery.isError && isUnauthorizedError(meQuery.error)) {
-      router.replace("/login");
-    }
-  }, [meQuery.isError, meQuery.error, router]);
-
-  async function handleLogout() {
-    const res = await logoutMutation.mutateAsync();
-    if (res.logout_url) {
-      window.location.href = res.logout_url;
-      return;
-    }
-    router.replace("/login");
-  }
-
   async function handleDeleteProject() {
     await deleteProject.mutateAsync(projectId);
     router.replace("/projects");
   }
 
-  if (meQuery.isLoading) {
-    return (
-      <div className="flex min-h-screen bg-background">
-        <aside className="flex h-screen w-56 shrink-0 flex-col border-r border-border bg-surface p-3">
-          <Skeleton className="mb-6 h-5 w-20" />
-          <Skeleton className="h-8 w-full" />
-        </aside>
-        <main className="min-w-0 flex-1 space-y-4 px-8 py-8">
-          <Skeleton className="h-6 w-48" />
-          <Skeleton className="h-64 w-full" />
-        </main>
-      </div>
-    );
-  }
-
-  const user = meQuery.data?.user;
-  if (!user) return null;
-
-  const canEdit = user.role === "developer" || user.role === "admin";
   const detail = detailQuery.data;
   const attachedIds = new Set(detail?.shared_infra.map((w) => w.id) ?? []);
   const availableSharedInfra = (sharedInfraCatalog.data?.workloads ?? []).filter(
     (w) => !w.project_id && !attachedIds.has(w.id)
   );
+  const mutationError = attachInfra.error ?? deleteProject.error;
 
   return (
-    <div className="flex min-h-screen bg-background">
-      <Sidebar
-        user={user}
-        onLogout={handleLogout}
-        loggingOut={logoutMutation.isPending}
-      />
-
-      <main className="min-w-0 flex-1 space-y-6 px-8 py-8">
+    <>
+      {mutationError && (
+        <Alert variant="error">{getApiErrorMessage(mutationError)}</Alert>
+      )}
         <div>
           <Link
             href="/projects"
@@ -313,7 +269,6 @@ function ProjectDetailContent() {
             </section>
           </div>
         ) : null}
-      </main>
 
       <CreateWorkloadModal
         open={newWorkloadOpen}
@@ -321,14 +276,18 @@ function ProjectDetailContent() {
         projectId={projectId}
         onCreated={(id) => router.push(`/workloads/${id}`)}
       />
-    </div>
+    </>
   );
 }
 
 export default function ProjectDetailPage() {
   return (
-    <Suspense fallback={null}>
-      <ProjectDetailContent />
-    </Suspense>
+    <AppShell mainClassName="min-w-0 flex-1 space-y-6 px-8 py-8">
+      {({ canEdit }) => (
+        <Suspense fallback={null}>
+          <ProjectDetailContent canEdit={canEdit} />
+        </Suspense>
+      )}
+    </AppShell>
   );
 }

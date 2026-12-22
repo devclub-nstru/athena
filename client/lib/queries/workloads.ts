@@ -65,32 +65,6 @@ export function useWorkloadDetailQuery(id: string, enabled = true) {
   });
 }
 
-export function useWorkloadLogsQuery(
-  id: string,
-  options: {
-    replica?: number;
-    tail?: number;
-    enabled?: boolean;
-    refetchInterval?: number | false;
-  } = {}
-) {
-  const { replica = 0, tail = 200, enabled = true, refetchInterval = 3_000 } =
-    options;
-  return useQuery<WorkloadLogsResponse>({
-    queryKey: ["workloads", id, "logs", { replica, tail }] as const,
-    enabled: enabled && Boolean(id),
-    refetchInterval,
-    retry: false,
-    queryFn: async () => {
-      const res = await api.get<WorkloadLogsResponse>(
-        `/api/workloads/${encodeURIComponent(id)}/logs`,
-        { params: { replica, tail } }
-      );
-      return res.data;
-    },
-  });
-}
-
 export function useCreateWorkloadMutation() {
   const queryClient = useQueryClient();
   return useMutation<WorkloadDetailResponse, Error, CreateWorkloadRequest>({

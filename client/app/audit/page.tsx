@@ -1,20 +1,15 @@
 "use client";
 
 import { ChevronLeft, ChevronRight } from "lucide-react";
-import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { AuditTable } from "@/components/audit/audit-table";
-import { Sidebar } from "@/components/layout/sidebar";
+import { AppShell } from "@/components/layout/app-shell";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Select, type SelectOption } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { getApiErrorMessage, isUnauthorizedError } from "@/lib/api";
-import {
-  useAuditLogsQuery,
-  useLogoutMutation,
-  useMeQuery,
-} from "@/lib/queries";
+import { getApiErrorMessage } from "@/lib/api";
+import { useAuditLogsQuery } from "@/lib/queries";
 import type { AuditOutcome } from "@/lib/types";
 
 const PAGE_SIZE = 25;
@@ -26,24 +21,11 @@ const OUTCOME_OPTIONS: SelectOption<AuditOutcome | "">[] = [
   { value: "denied", label: "denied" },
 ];
 
-export default function AuditPage() {
-  const router = useRouter();
-  const meQuery = useMeQuery();
-  const logoutMutation = useLogoutMutation();
-
+function AuditContent({ canViewAll }: { canViewAll: boolean }) {
   const [action, setAction] = useState("");
   const [outcome, setOutcome] = useState<AuditOutcome | "">("");
   const [actorId, setActorId] = useState("");
   const [offset, setOffset] = useState(0);
-
-  useEffect(() => {
-    if (meQuery.isError && isUnauthorizedError(meQuery.error)) {
-      router.replace("/login");
-    }
-  }, [meQuery.isError, meQuery.error, router]);
-
-  const user = meQuery.data?.user;
-  const canViewAll = user?.role === "developer" || user?.role === "admin";
 
   const logsQuery = useAuditLogsQuery(
     {
@@ -53,51 +35,8 @@ export default function AuditPage() {
       limit: PAGE_SIZE,
       offset,
     },
-    Boolean(user)
+    true
   );
-
-  async function handleLogout() {
-    const res = await logoutMutation.mutateAsync();
-    if (res.logout_url) {
-      window.location.href = res.logout_url;
-      return;
-    }
-    router.replace("/login");
-  }
-
-  if (
-    meQuery.isLoading ||
-    (meQuery.isError && isUnauthorizedError(meQuery.error))
-  ) {
-    return (
-      <div className="flex min-h-screen bg-background">
-        <aside className="flex h-screen w-56 shrink-0 flex-col border-r border-border bg-surface p-3">
-          <Skeleton className="mb-6 h-5 w-20" />
-          <div className="flex-1 space-y-2">
-            <Skeleton className="h-8 w-full" />
-            <Skeleton className="h-8 w-full" />
-          </div>
-          <Skeleton className="h-10 w-full" />
-        </aside>
-        <main className="min-w-0 flex-1 px-8 py-8">
-          <Skeleton className="h-5 w-28" />
-          <Skeleton className="mt-2 h-3.5 w-64" />
-          <div className="mt-6 flex gap-2.5">
-            <Skeleton className="h-8 w-64" />
-            <Skeleton className="h-8 w-32" />
-            <Skeleton className="h-8 w-60" />
-          </div>
-          <div className="mt-4 space-y-2 rounded-md border border-border bg-surface p-3">
-            {Array.from({ length: 6 }).map((_, i) => (
-              <Skeleton key={i} className="h-8 w-full" />
-            ))}
-          </div>
-        </main>
-      </div>
-    );
-  }
-
-  if (!user) return null;
 
   const logs = logsQuery.data?.logs ?? [];
   const total = logsQuery.data?.total ?? 0;
@@ -107,14 +46,7 @@ export default function AuditPage() {
   const hasNext = offset + PAGE_SIZE < total;
 
   return (
-    <div className="flex min-h-screen bg-background">
-      <Sidebar
-        user={user}
-        onLogout={handleLogout}
-        loggingOut={logoutMutation.isPending}
-      />
-
-      <main className="min-w-0 flex-1 px-8 py-8">
+    <>
         <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
           <div className="space-y-1">
             <h1 className="text-base font-medium text-foreground">
@@ -229,7 +161,14 @@ export default function AuditPage() {
             </div>
           </>
         )}
-      </main>
-    </div>
+    </>
+  );
+}
+
+export default function AuditPage() {
+  return (
+    <AppShell>
+      {({ canEdit }) => <AuditContent canViewAll={canEdit} />}
+    </AppShell>
   );
 }
