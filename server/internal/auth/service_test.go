@@ -16,6 +16,7 @@ import (
 
 type fakeRepo struct {
 	users      map[string]*User
+	sessions   map[string]*Session
 	backupKeys map[string]*BackupKey
 	revokedFor []string
 }
@@ -23,6 +24,7 @@ type fakeRepo struct {
 func newFakeRepo() *fakeRepo {
 	return &fakeRepo{
 		users:      make(map[string]*User),
+		sessions:   make(map[string]*Session),
 		backupKeys: make(map[string]*BackupKey),
 	}
 }
@@ -114,14 +116,59 @@ func (f *fakeRepo) UpdateUserActive(_ context.Context, id string, isActive bool)
 	return &cp, nil
 }
 
-func (f *fakeRepo) CreateSession(_ context.Context, s *Session) (*Session, error) { return s, nil }
-func (f *fakeRepo) FindActiveSessionByID(_ context.Context, _ string) (*Session, error) {
-	return nil, ErrNotFound
+func (f *fakeRepo) CreateSession(_ context.Context, s *Session) (*Session, error) {
+	cp := *s
+	f.sessions[s.ID] = &cp
+	return &cp, nil
+}
+func (f *fakeRepo) FindActiveSessionByID(_ context.Context, id string) (*Session, error) {
+	s, ok := f.sessions[id]
+	if !ok || s.RevokedAt != nil || time.Now().UTC().After(s.ExpiresAt) {
+		return nil, ErrNotFound
+	}
+	cp := *s
+	return &cp, nil
+}
+func (f *fakeRepo) ListActiveSessionsByUser(_ context.Context, userID string) ([]Session, error) {
+	out := make([]Session, 0)
+	now := time.Now().UTC()
+	for _, s := range f.sessions {
+		if s.UserID == userID && s.RevokedAt == nil && s.ExpiresAt.After(now) {
+			out = append(out, *s)
+		}
+	}
+	return out, nil
 }
 func (f *fakeRepo) RotateSessionRefreshToken(_ context.Context, _, _ string, _ time.Time) error {
 	return nil
 }
-func (f *fakeRepo) RevokeSession(_ context.Context, _ string) error { return nil }
+func (f *fakeRepo) RevokeSession(_ context.Context, id string) error {
+	if s, ok := f.sessions[id]; ok {
+		now := time.Now().UTC()
+		s.RevokedAt = &now
+	}
+	return nil
+}
+func (f *fakeRepo) RevokeSessionByIDAndUser(_ context.Context, sessionID, userID string) error {
+	s, ok := f.sessions[sessionID]
+	if !ok || s.UserID != userID || s.RevokedAt != nil {
+		return ErrNotFound
+	}
+	now := time.Now().UTC()
+	s.RevokedAt = &now
+	return nil
+}
+func (f *fakeRepo) RevokeAllSessionsByUser(_ context.Context, userID, keepSessionID string) (int64, error) {
+	var count int64
+	now := time.Now().UTC()
+	for _, s := range f.sessions {
+		if s.UserID == userID && s.RevokedAt == nil && s.ExpiresAt.After(now) && (keepSessionID == "" || s.ID != keepSessionID) {
+			s.RevokedAt = &now
+			count++
+		}
+	}
+	return count, nil
+}
 func (f *fakeRepo) RevokeSessionsByUserID(_ context.Context, userID string) error {
 	f.revokedFor = append(f.revokedFor, userID)
 	return nil
@@ -129,6 +176,17 @@ func (f *fakeRepo) RevokeSessionsByUserID(_ context.Context, userID string) erro
 func (f *fakeRepo) RevokeSessionsByKaelSID(_ context.Context, _ string) error { return nil }
 func (f *fakeRepo) RevokeSessionsByKaelSub(_ context.Context, _ string) error { return nil }
 func (f *fakeRepo) TouchSession(_ context.Context, _ string) error            { return nil }
+func (f *fakeRepo) DeleteExpiredAndRevokedSessions(_ context.Context, retention time.Duration) (int64, error) {
+	cutoff := time.Now().UTC().Add(-retention)
+	var deleted int64
+	for id, s := range f.sessions {
+		if (s.RevokedAt != nil && s.RevokedAt.Before(cutoff)) || s.ExpiresAt.Before(cutoff) {
+			delete(f.sessions, id)
+			deleted++
+		}
+	}
+	return deleted, nil
+}
 
 func (f *fakeRepo) CreateBackupKey(_ context.Context, k *BackupKey) (*BackupKey, error) {
 	k.ID = "bk-" + k.KeyID
@@ -218,5 +276,45 @@ func TestBootstrapAdminAndLastAdminGuards(t *testing.T) {
 	// 7. admin2 is now the last active admin and is protected.
 	if _, err := svc.UpdateUserRole(ctx, admin2.ID, RoleViewer); err == nil {
 		t.Fatal("expected error demoting remaining active admin")
+	}
+}
+
+func TestSessionManagementAndCleanup(t *testing.T) {
+	ctx := context.Background()
+	svc, repo := newTestService(t)
+
+	now := time.Now().UTC()
+	future := now.Add(time.Hour)
+	stale := now.Add(-48 * time.Hour)
+
+	repo.sessions["s1"] = &Session{ID: "s1", UserID: "u1", AuthMethod: MethodBackupKey, ExpiresAt: future}
+	repo.sessions["s2"] = &Session{ID: "s2", UserID: "u1", AuthMethod: MethodKael, ExpiresAt: future}
+	repo.sessions["s3"] = &Session{ID: "s3", UserID: "u1", AuthMethod: MethodKael, ExpiresAt: stale}
+
+	// List returns only active sessions and marks current.
+	list, err := svc.ListUserSessions(ctx, "u1", "s1")
+	if err != nil {
+		t.Fatalf("ListUserSessions() error = %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("expected 2 active sessions, got %d", len(list))
+	}
+
+	// Revoke all other devices keeps s1 active.
+	count, err := svc.RevokeAllUserSessions(ctx, "u1", "s1")
+	if err != nil {
+		t.Fatalf("RevokeAllUserSessions() error = %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 revoked session, got %d", count)
+	}
+
+	// Cleanup prunes the stale expired session s3.
+	deleted, err := svc.CleanupSessions(ctx, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("CleanupSessions() error = %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("expected 1 deleted session, got %d", deleted)
 	}
 }

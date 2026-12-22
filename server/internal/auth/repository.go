@@ -31,12 +31,16 @@ type Repository interface {
 	// Sessions
 	CreateSession(ctx context.Context, s *Session) (*Session, error)
 	FindActiveSessionByID(ctx context.Context, id string) (*Session, error)
+	ListActiveSessionsByUser(ctx context.Context, userID string) ([]Session, error)
 	RotateSessionRefreshToken(ctx context.Context, sessionID, newHash string, expiresAt time.Time) error
 	RevokeSession(ctx context.Context, id string) error
+	RevokeSessionByIDAndUser(ctx context.Context, sessionID, userID string) error
+	RevokeAllSessionsByUser(ctx context.Context, userID, keepSessionID string) (int64, error)
 	RevokeSessionsByUserID(ctx context.Context, userID string) error
 	RevokeSessionsByKaelSID(ctx context.Context, kaelSID string) error
 	RevokeSessionsByKaelSub(ctx context.Context, kaelSub string) error
 	TouchSession(ctx context.Context, id string) error
+	DeleteExpiredAndRevokedSessions(ctx context.Context, retention time.Duration) (int64, error)
 
 	// Backup keys
 	CreateBackupKey(ctx context.Context, k *BackupKey) (*BackupKey, error)
@@ -225,6 +229,87 @@ func (r *PostgresRepository) FindActiveSessionByID(ctx context.Context, id strin
 		  AND expires_at > NOW()
 	`
 	return scanSession(r.pool.QueryRow(ctx, q, id))
+}
+
+func (r *PostgresRepository) ListActiveSessionsByUser(ctx context.Context, userID string) ([]Session, error) {
+	const q = `
+		SELECT id, user_id, kael_sid, refresh_token_hash, auth_method, ip_address, user_agent, expires_at, revoked_at, created_at, last_used_at
+		FROM sessions
+		WHERE user_id = $1
+		  AND revoked_at IS NULL
+		  AND expires_at > NOW()
+		ORDER BY last_used_at DESC
+	`
+	rows, err := r.pool.Query(ctx, q, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	sessions := make([]Session, 0)
+	for rows.Next() {
+		s, err := scanSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		sessions = append(sessions, *s)
+	}
+	return sessions, rows.Err()
+}
+
+func (r *PostgresRepository) RevokeSessionByIDAndUser(ctx context.Context, sessionID, userID string) error {
+	const q = `
+		UPDATE sessions
+		SET revoked_at = NOW()
+		WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
+	`
+	tag, err := r.pool.Exec(ctx, q, sessionID, userID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *PostgresRepository) RevokeAllSessionsByUser(ctx context.Context, userID, keepSessionID string) (int64, error) {
+	if keepSessionID != "" {
+		const q = `
+			UPDATE sessions
+			SET revoked_at = NOW()
+			WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL AND expires_at > NOW()
+		`
+		tag, err := r.pool.Exec(ctx, q, userID, keepSessionID)
+		if err != nil {
+			return 0, err
+		}
+		return tag.RowsAffected(), nil
+	}
+	const q = `
+		UPDATE sessions
+		SET revoked_at = NOW()
+		WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > NOW()
+	`
+	tag, err := r.pool.Exec(ctx, q, userID)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+func (r *PostgresRepository) DeleteExpiredAndRevokedSessions(ctx context.Context, retention time.Duration) (int64, error) {
+	cutoff := time.Now().UTC().Add(-retention)
+	const q = `
+		DELETE FROM sessions
+		WHERE (revoked_at IS NOT NULL AND revoked_at < $1)
+		   OR expires_at < $1
+	`
+	tag, err := r.pool.Exec(ctx, q, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }
 
 func (r *PostgresRepository) RotateSessionRefreshToken(ctx context.Context, sessionID, newHash string, expiresAt time.Time) error {

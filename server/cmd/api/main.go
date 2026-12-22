@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/devclub-nstru/athena/internal/auth"
 	"github.com/devclub-nstru/athena/internal/bootstrap"
 )
 
@@ -28,6 +29,10 @@ func run() error {
 		return err
 	}
 	defer app.Close()
+
+	if app.Auth != nil {
+		app.Auth.StartSessionCleanup(ctx, auth.DefaultSessionCleanupInterval, auth.DefaultSessionRetention)
+	}
 
 	errCh := make(chan error, 1)
 	go func() {

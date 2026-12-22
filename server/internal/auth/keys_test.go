@@ -14,7 +14,7 @@ func newTestSigner(t *testing.T) *KeySigner {
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
 	}
-	return &KeySigner{privateKey: priv, publicKey: pub}
+	return newKeySignerFromKeys(priv, pub)
 }
 
 func TestBackupKeySignAndVerify(t *testing.T) {
@@ -76,5 +76,53 @@ func TestSessionTokenSignAndVerify(t *testing.T) {
 	tampered := parts[0] + "." + first + parts[1][1:]
 	if _, err := signer.VerifySessionToken(tampered); err == nil {
 		t.Fatal("expected error for tampered session token")
+	}
+}
+
+func TestMultiKeyRotation(t *testing.T) {
+	oldSigner := newTestSigner(t)
+	newSigner := newTestSigner(t)
+
+	exp := time.Now().UTC().Add(time.Hour)
+	_, _, oldPEM, err := oldSigner.IssueBackupKey("user-1", &exp)
+	if err != nil {
+		t.Fatalf("IssueBackupKey(old) error = %v", err)
+	}
+	oldTok, err := oldSigner.SignSessionToken("sess-old", "user-1", exp)
+	if err != nil {
+		t.Fatalf("SignSessionToken(old) error = %v", err)
+	}
+
+	// Before adding old public key, newSigner rejects both.
+	if _, _, err := newSigner.VerifyBackupKey(oldPEM); err == nil {
+		t.Fatal("expected newSigner without old key to reject old PEM")
+	}
+	if _, err := newSigner.VerifySessionToken(oldTok); err == nil {
+		t.Fatal("expected newSigner without old key to reject old session token")
+	}
+
+	// After trusting the old public key, both verify seamlessly.
+	newSigner.addVerifyKey(oldSigner.privateKey.Public().(ed25519.PublicKey))
+	if newSigner.TrustedKeyCount() != 2 {
+		t.Fatalf("expected 2 trusted keys, got %d", newSigner.TrustedKeyCount())
+	}
+	if _, _, err := newSigner.VerifyBackupKey(oldPEM); err != nil {
+		t.Fatalf("expected rotated signer to verify old PEM, got %v", err)
+	}
+	if _, err := newSigner.VerifySessionToken(oldTok); err != nil {
+		t.Fatalf("expected rotated signer to verify old session token, got %v", err)
+	}
+
+	// New tokens are signed with the new active key ID.
+	newTok, err := newSigner.SignSessionToken("sess-new", "user-1", exp)
+	if err != nil {
+		t.Fatalf("SignSessionToken(new) error = %v", err)
+	}
+	claims, err := newSigner.VerifySessionToken(newTok)
+	if err != nil {
+		t.Fatalf("VerifySessionToken(new) error = %v", err)
+	}
+	if claims.SignerKeyID != newSigner.ActiveKeyID() {
+		t.Fatalf("expected signer kid %q, got %q", newSigner.ActiveKeyID(), claims.SignerKeyID)
 	}
 }

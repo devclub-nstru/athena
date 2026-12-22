@@ -492,6 +492,61 @@ func (s *Service) ensureNotLastAdmin(ctx context.Context) error {
 	return nil
 }
 
+// ListUserSessions returns all active sessions for userID, marking currentSessionID.
+func (s *Service) ListUserSessions(ctx context.Context, userID, currentSessionID string) ([]SessionResponse, error) {
+	sessions, err := s.repo.ListActiveSessionsByUser(ctx, userID)
+	if err != nil {
+		s.logger.Error("list active sessions failed", "error", err)
+		return nil, apperror.Internal("failed to list sessions")
+	}
+	out := make([]SessionResponse, 0, len(sessions))
+	for _, sess := range sessions {
+		out = append(out, SessionResponse{
+			ID:         sess.ID,
+			AuthMethod: sess.AuthMethod,
+			IPAddress:  sess.IPAddress,
+			UserAgent:  sess.UserAgent,
+			IsCurrent:  currentSessionID != "" && sess.ID == currentSessionID,
+			CreatedAt:  sess.CreatedAt,
+			LastUsedAt: sess.LastUsedAt,
+			ExpiresAt:  sess.ExpiresAt,
+		})
+	}
+	return out, nil
+}
+
+// RevokeUserSession revokes a single active session owned by userID.
+func (s *Service) RevokeUserSession(ctx context.Context, sessionID, userID string) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return apperror.BadRequest("invalid_session_id", "session id is required")
+	}
+	err := s.repo.RevokeSessionByIDAndUser(ctx, sessionID, userID)
+	if errors.Is(err, ErrNotFound) {
+		return apperror.NotFound("session_not_found", "session not found or already revoked")
+	}
+	if err != nil {
+		s.logger.Error("revoke user session failed", "error", err)
+		return apperror.Internal("failed to revoke session")
+	}
+	return nil
+}
+
+// RevokeAllUserSessions revokes all active sessions for userID, optionally
+// keeping keepSessionID active.
+func (s *Service) RevokeAllUserSessions(ctx context.Context, userID, keepSessionID string) (int64, error) {
+	count, err := s.repo.RevokeAllSessionsByUser(ctx, userID, keepSessionID)
+	if err != nil {
+		s.logger.Error("revoke all user sessions failed", "error", err)
+		return 0, apperror.Internal("failed to revoke sessions")
+	}
+	return count, nil
+}
+
+// CleanupSessions removes expired and revoked sessions older than retention.
+func (s *Service) CleanupSessions(ctx context.Context, retention time.Duration) (int64, error) {
+	return s.repo.DeleteExpiredAndRevokedSessions(ctx, retention)
+}
+
 func (s *Service) upsertKaelUser(ctx context.Context, claims *KaelIDClaims) (*User, error) {
 	// 1. Always match on immutable Kael sub first.
 	user, err := s.repo.FindUserByKaelSub(ctx, claims.Subject)

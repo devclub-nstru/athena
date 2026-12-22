@@ -31,13 +31,17 @@ func New(ctx context.Context) (*application.App, *http.Server, error) {
 
 	var authSvc *auth.Service
 	if cfg.Auth.HasPrivateKey() {
-		signer, err := auth.LoadKeySigner(cfg.Auth.PrivateKeyPath)
+		signer, err := auth.LoadKeySigner(cfg.Auth.PrivateKeyPath, cfg.Auth.PreviousPublicKeyPaths...)
 		if err != nil {
 			db.Close()
 			return nil, nil, fmt.Errorf("load auth private key: %w", err)
 		}
 		repo := auth.NewPostgresRepository(db.Pool)
 		authSvc = auth.NewService(cfg, repo, signer, logger)
+		logger.Info("auth signing keys loaded",
+			"active_kid", signer.ActiveKeyID(),
+			"trusted_keys", signer.TrustedKeyCount(),
+		)
 	}
 
 	logger.Info("auth mode initialized",

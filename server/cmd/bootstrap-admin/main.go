@@ -54,7 +54,7 @@ func run() error {
 		return errors.New("AUTH_PRIVATE_KEY_PATH is not set in environment or .env")
 	}
 
-	signer, err := auth.LoadKeySigner(cfg.Auth.PrivateKeyPath)
+	signer, err := auth.LoadKeySigner(cfg.Auth.PrivateKeyPath, cfg.Auth.PreviousPublicKeyPaths...)
 	if err != nil {
 		return fmt.Errorf("load private key: %w", err)
 	}

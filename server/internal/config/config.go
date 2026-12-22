@@ -45,7 +45,8 @@ const (
 
 // AuthConfig holds local backup authentication settings.
 type AuthConfig struct {
-	PrivateKeyPath string
+	PrivateKeyPath          string
+	PreviousPublicKeyPaths  []string
 }
 
 // IsConfigured reports whether all required Kael OIDC settings are present.
@@ -199,7 +200,8 @@ func Load() (*Config, error) {
 			PostLogoutRedirectURI: strings.TrimSpace(os.Getenv("KAEL_POST_LOGOUT_REDIRECT_URI")),
 		},
 		Auth: AuthConfig{
-			PrivateKeyPath: strings.TrimSpace(os.Getenv("AUTH_PRIVATE_KEY_PATH")),
+			PrivateKeyPath:         strings.TrimSpace(os.Getenv("AUTH_PRIVATE_KEY_PATH")),
+			PreviousPublicKeyPaths: getCSVEnv("AUTH_PREVIOUS_PUBLIC_KEY_PATHS"),
 		},
 	}, nil
 }
@@ -209,6 +211,21 @@ func getEnv(key, fallback string) string {
 		return val
 	}
 	return fallback
+}
+
+func getCSVEnv(key string) []string {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func getInt32Env(key string, fallback int32) (int32, error) {

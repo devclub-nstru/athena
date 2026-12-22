@@ -75,3 +75,30 @@ type UpdateUserStatusRequest struct {
 type UserListResponse struct {
 	Users []User `json:"users"`
 }
+
+// SessionResponse describes an active session with an IsCurrent marker.
+type SessionResponse struct {
+	ID         string     `json:"id"`
+	AuthMethod AuthMethod `json:"auth_method"`
+	IPAddress  *string    `json:"ip_address,omitempty"`
+	UserAgent  *string    `json:"user_agent,omitempty"`
+	IsCurrent  bool       `json:"is_current"`
+	CreatedAt  time.Time  `json:"created_at"`
+	LastUsedAt time.Time  `json:"last_used_at"`
+	ExpiresAt  time.Time  `json:"expires_at"`
+}
+
+// SessionListResponse is returned by GET /api/auth/sessions and admin session listing.
+type SessionListResponse struct {
+	Sessions []SessionResponse `json:"sessions"`
+}
+
+// RevokeAllSessionsRequest is the optional JSON body for POST /api/auth/sessions/revoke-all.
+type RevokeAllSessionsRequest struct {
+	KeepCurrent bool `json:"keep_current"`
+}
+
+// RevokeSessionsResponse reports how many sessions were revoked.
+type RevokeSessionsResponse struct {
+	RevokedCount int64 `json:"revoked_count"`
+}

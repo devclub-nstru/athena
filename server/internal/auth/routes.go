@@ -19,16 +19,26 @@ func Routes(svc *Service) chi.Router {
 	r.Group(func(authed chi.Router) {
 		authed.Use(RequireAuth(svc))
 		authed.Get("/me", h.Me)
+
+		// Active session / device management
+		authed.Get("/sessions", h.ListSessions)
+		authed.Delete("/sessions/{id}", h.RevokeMySession)
+		authed.Post("/sessions/revoke-all", h.RevokeAllMySessions)
+
+		// Backup key management
 		authed.Get("/keys", h.ListKeys)
 		authed.Post("/keys", h.CreateKey)
 		authed.Delete("/keys/{id}", h.RevokeKey)
 
-		// Admin-only user & role management
+		// Admin-only user, role, and session management
 		authed.Route("/admin", func(admin chi.Router) {
 			admin.Use(RequireRole(RoleAdmin))
 			admin.Get("/users", h.ListUsers)
 			admin.Patch("/users/{id}/role", h.UpdateUserRole)
 			admin.Patch("/users/{id}/status", h.UpdateUserStatus)
+			admin.Get("/users/{id}/sessions", h.AdminListUserSessions)
+			admin.Delete("/users/{id}/sessions/{sessionID}", h.AdminRevokeUserSession)
+			admin.Post("/users/{id}/sessions/revoke-all", h.AdminRevokeAllUserSessions)
 		})
 	})
 
