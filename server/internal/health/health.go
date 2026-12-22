@@ -15,6 +15,7 @@ type Response struct {
 	Status      string     `json:"status"`
 	Environment string     `json:"environment"`
 	Database    string     `json:"database"`
+	Docker      string     `json:"docker"`
 	Auth        AuthStatus `json:"auth"`
 }
 
@@ -25,7 +26,7 @@ type AuthStatus struct {
 	Kael      bool            `json:"kael"`
 }
 
-// Handler returns an http.HandlerFunc that reports database and auth status.
+// Handler returns an http.HandlerFunc that reports database, docker, and auth status.
 func Handler(app *application.App) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
@@ -36,6 +37,7 @@ func Handler(app *application.App) http.HandlerFunc {
 			Status:      "ok",
 			Environment: app.Config.Env,
 			Database:    "up",
+			Docker:      "down",
 			Auth: AuthStatus{
 				Mode:      authMode,
 				BackupKey: app.Config.AllowsBackupKeyAuth(),
@@ -49,7 +51,19 @@ func Handler(app *application.App) http.HandlerFunc {
 			resp.Status = "degraded"
 			resp.Database = "down"
 			statusCode = http.StatusServiceUnavailable
-		} else if authMode == config.AuthModeDisabled {
+		}
+
+		if app.Runtime != nil {
+			if err := app.Runtime.Ping(ctx); err == nil {
+				resp.Docker = "up"
+			} else {
+				resp.Status = "degraded"
+			}
+		} else {
+			resp.Status = "degraded"
+		}
+
+		if authMode == config.AuthModeDisabled {
 			resp.Status = "degraded"
 		}
 

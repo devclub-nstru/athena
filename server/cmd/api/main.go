@@ -33,6 +33,12 @@ func run() error {
 	if app.DB != nil {
 		app.DB.StartMonitor(ctx)
 	}
+	if app.Runtime != nil {
+		app.Runtime.StartMonitor(ctx)
+	}
+	if app.Scheduler != nil {
+		app.Scheduler.Start(ctx)
+	}
 	if app.Auth != nil {
 		app.Auth.StartSessionCleanup(ctx, auth.DefaultSessionCleanupInterval, auth.DefaultSessionRetention)
 	}

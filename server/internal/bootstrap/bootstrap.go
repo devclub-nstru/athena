@@ -11,9 +11,13 @@ import (
 	"github.com/devclub-nstru/athena/internal/audit"
 	"github.com/devclub-nstru/athena/internal/auth"
 	"github.com/devclub-nstru/athena/internal/config"
+	"github.com/devclub-nstru/athena/internal/crypto"
 	"github.com/devclub-nstru/athena/internal/database"
 	"github.com/devclub-nstru/athena/internal/ratelimit"
 	"github.com/devclub-nstru/athena/internal/router"
+	"github.com/devclub-nstru/athena/internal/runtime"
+	"github.com/devclub-nstru/athena/internal/scheduler"
+	"github.com/devclub-nstru/athena/internal/workload"
 )
 
 // New loads configuration, initializes shared infrastructure, builds the
@@ -56,6 +60,27 @@ func New(ctx context.Context) (*application.App, *http.Server, error) {
 		"kael", cfg.AllowsKaelAuth(),
 	)
 
+	if cfg.Secrets.KeyPath == "" {
+		db.Close()
+		return nil, nil, fmt.Errorf("ATHENA_SECRETS_KEY_PATH is required for workload secret encryption")
+	}
+	cipher, err := crypto.LoadCipher(cfg.Secrets.KeyPath)
+	if err != nil {
+		db.Close()
+		return nil, nil, fmt.Errorf("load secrets key: %w", err)
+	}
+
+	dockerClient, err := runtime.NewDockerClient(ctx, cfg.Docker.Host, logger)
+	if err != nil {
+		db.Close()
+		return nil, nil, fmt.Errorf("init docker runtime: %w", err)
+	}
+
+	workloadRepo := workload.NewPostgresRepository(db.Pool)
+	workloadSvc := workload.NewService(workloadRepo, cipher, auditSvc, logger)
+	ctrl := scheduler.NewController(workloadRepo, workloadSvc, dockerClient, cfg.Docker.Network, cfg.Docker.ReconcileInterval, logger)
+	workloadSvc.SetTrigger(ctrl.Trigger)
+
 	unauthLimiter := ratelimit.New(ratelimit.Config{
 		Rate:       cfg.RateLimit.UnauthRPS,
 		Burst:      cfg.RateLimit.UnauthBurst,
@@ -69,7 +94,7 @@ func New(ctx context.Context) (*application.App, *http.Server, error) {
 		IdleTTL:    cfg.RateLimit.IdleTTL,
 	})
 
-	app := application.New(cfg, logger, db, authSvc, auditSvc, unauthLimiter, authLimiter)
+	app := application.New(cfg, logger, db, authSvc, auditSvc, dockerClient, workloadSvc, ctrl, unauthLimiter, authLimiter)
 	handler := router.New(app)
 
 	srv := &http.Server{

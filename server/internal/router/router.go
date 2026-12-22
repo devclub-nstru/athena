@@ -9,6 +9,7 @@ import (
 	"github.com/devclub-nstru/athena/internal/health"
 	appmiddleware "github.com/devclub-nstru/athena/internal/middleware"
 	"github.com/devclub-nstru/athena/internal/ratelimit"
+	"github.com/devclub-nstru/athena/internal/workload"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 )
@@ -23,7 +24,7 @@ func New(app *application.App) *chi.Mux {
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.Timeout(app.Config.HTTP.RequestTimeout))
 
-	// Always expose /health so the frontend and probes can inspect DB and auth state.
+	// Always expose /health so the frontend and probes can inspect DB, Docker, and auth state.
 	r.With(ratelimit.Unauthenticated(app.UnauthLimiter)).Get("/health", health.Handler(app))
 
 	// Gate all application routes behind auth configuration.
@@ -32,21 +33,29 @@ func New(app *application.App) *chi.Mux {
 		if app.Auth != nil {
 			protected.Mount("/api/auth", auth.Routes(app.Auth, app.UnauthLimiter, app.AuthLimiter))
 
-			if app.Audit != nil {
-				auditHandler := audit.NewHandler(app.Audit)
-				protected.Group(func(admin chi.Router) {
-					admin.Use(auth.RequireAuth(app.Auth))
-					admin.Use(ratelimit.Authenticated(app.AuthLimiter, auth.UserIDFromRequest))
-					admin.Use(auth.RequireRole(auth.RoleAdmin))
-					admin.Get("/api/audit/logs", auditHandler.List)
-				})
-			}
+			// Authenticated API routes (composite ip|userID rate limit).
+			protected.Group(func(authed chi.Router) {
+				authed.Use(auth.RequireAuth(app.Auth))
+				authed.Use(ratelimit.Authenticated(app.AuthLimiter, auth.UserIDFromRequest))
+
+				if app.Workloads != nil {
+					authed.Mount("/api/projects", workload.ProjectRoutes(app.Workloads))
+					authed.Mount("/api/workloads", workload.WorkloadRoutes(app.Workloads))
+				}
+
+				if app.Audit != nil {
+					auditHandler := audit.NewHandler(app.Audit)
+					authed.With(auth.RequireRole(auth.RoleAdmin)).Get("/api/audit/logs", auditHandler.List)
+				}
+			})
 		} else {
-			// When auth is disabled, match /api/auth/* and /api/audit/* so the middleware rejects with 503.
-			protected.With(ratelimit.Unauthenticated(app.UnauthLimiter)).
-				HandleFunc("/api/auth/*", func(_ http.ResponseWriter, _ *http.Request) {})
-			protected.With(ratelimit.Unauthenticated(app.UnauthLimiter)).
-				HandleFunc("/api/audit/*", func(_ http.ResponseWriter, _ *http.Request) {})
+			// When auth is disabled, match API prefixes so the middleware rejects with 503.
+			rl := ratelimit.Unauthenticated(app.UnauthLimiter)
+			noop := func(_ http.ResponseWriter, _ *http.Request) {}
+			protected.With(rl).HandleFunc("/api/auth/*", noop)
+			protected.With(rl).HandleFunc("/api/audit/*", noop)
+			protected.With(rl).HandleFunc("/api/projects/*", noop)
+			protected.With(rl).HandleFunc("/api/workloads/*", noop)
 		}
 	})
 

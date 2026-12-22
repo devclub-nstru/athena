@@ -1,0 +1,13 @@
+DROP TRIGGER IF EXISTS trg_workload_instances_updated_at ON workload_instances;
+DROP TABLE IF EXISTS workload_instances;
+DROP TABLE IF EXISTS workload_dependencies;
+DROP TRIGGER IF EXISTS trg_workload_env_vars_updated_at ON workload_env_vars;
+DROP TABLE IF EXISTS workload_env_vars;
+DROP TABLE IF EXISTS workload_ports;
+DROP TABLE IF EXISTS project_infra;
+DROP TRIGGER IF EXISTS trg_workloads_updated_at ON workloads;
+DROP TABLE IF EXISTS workloads;
+DROP TRIGGER IF EXISTS trg_projects_updated_at ON projects;
+DROP TABLE IF EXISTS projects;
+DROP TYPE IF EXISTS workload_status;
+DROP TYPE IF EXISTS workload_kind;

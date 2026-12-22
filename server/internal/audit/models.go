@@ -17,8 +17,18 @@ const (
 	ActionBackupKeyIssued      Action = "auth.key.issued"
 	ActionBackupKeyRevoked     Action = "auth.key.revoked"
 	ActionAdminBootstrapped    Action = "auth.admin.bootstrapped"
-	ActionUserRoleChanged      Action = "auth.user.role_changed"
-	ActionUserStatusChanged    Action = "auth.user.status_changed"
+	ActionUserRoleChanged       Action = "auth.user.role_changed"
+	ActionUserStatusChanged     Action = "auth.user.status_changed"
+	ActionProjectCreated        Action = "project.created"
+	ActionProjectDeleted        Action = "project.deleted"
+	ActionWorkloadCreated       Action = "workload.created"
+	ActionWorkloadUpdated       Action = "workload.updated"
+	ActionWorkloadDeleted       Action = "workload.deleted"
+	ActionWorkloadScaled        Action = "workload.scaled"
+	ActionWorkloadEnvUpdated    Action = "workload.env.updated"
+	ActionWorkloadEnvDeleted    Action = "workload.env.deleted"
+	ActionWorkloadEnvRevealed   Action = "workload.env.revealed"
+	ActionWorkloadDepsUpdated   Action = "workload.dependency.updated"
 )
 
 // Outcome classifies the result of an audited action.
@@ -42,6 +52,8 @@ const (
 	TargetUser      TargetType = "user"
 	TargetSession   TargetType = "session"
 	TargetBackupKey TargetType = "backup_key"
+	TargetProject   TargetType = "project"
+	TargetWorkload  TargetType = "workload"
 )
 
 // Entry represents a persisted row in audit_logs.

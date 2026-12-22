@@ -8,6 +8,9 @@ import (
 	"github.com/devclub-nstru/athena/internal/config"
 	"github.com/devclub-nstru/athena/internal/database"
 	"github.com/devclub-nstru/athena/internal/ratelimit"
+	"github.com/devclub-nstru/athena/internal/runtime"
+	"github.com/devclub-nstru/athena/internal/scheduler"
+	"github.com/devclub-nstru/athena/internal/workload"
 )
 
 // App is the central container that owns shared dependencies and serves as the
@@ -18,6 +21,9 @@ type App struct {
 	DB            *database.DB
 	Auth          *auth.Service
 	Audit         *audit.Service
+	Runtime       runtime.Runtime
+	Workloads     *workload.Service
+	Scheduler     *scheduler.Controller
 	UnauthLimiter *ratelimit.Limiter
 	AuthLimiter   *ratelimit.Limiter
 }
@@ -29,6 +35,9 @@ func New(
 	db *database.DB,
 	authSvc *auth.Service,
 	auditSvc *audit.Service,
+	rt runtime.Runtime,
+	workloadSvc *workload.Service,
+	ctrl *scheduler.Controller,
 	unauthLimiter *ratelimit.Limiter,
 	authLimiter *ratelimit.Limiter,
 ) *App {
@@ -38,6 +47,9 @@ func New(
 		DB:            db,
 		Auth:          authSvc,
 		Audit:         auditSvc,
+		Runtime:       rt,
+		Workloads:     workloadSvc,
+		Scheduler:     ctrl,
 		UnauthLimiter: unauthLimiter,
 		AuthLimiter:   authLimiter,
 	}

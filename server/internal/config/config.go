@@ -20,6 +20,20 @@ type Config struct {
 	Kael        KaelConfig
 	Auth        AuthConfig
 	RateLimit   RateLimitConfig
+	Docker      DockerConfig
+	Secrets     SecretsConfig
+}
+
+// DockerConfig holds Docker Engine runtime and scheduler settings.
+type DockerConfig struct {
+	Host              string
+	Network           string
+	ReconcileInterval time.Duration
+}
+
+// SecretsConfig holds the path to Athena's dedicated env-var encryption key PEM.
+type SecretsConfig struct {
+	KeyPath string
 }
 
 // RateLimitConfig holds in-memory token bucket rate limit settings.
@@ -215,6 +229,10 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	reconcileInterval, err := getDurationEnv("RECONCILE_INTERVAL", 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
 
 	port := getEnv("PORT", "8080")
 	if _, err := strconv.Atoi(port); err != nil {
@@ -260,6 +278,14 @@ func Load() (*Config, error) {
 			AuthMaxBuckets:   int(authMaxBuckets),
 			IdleTTL:          rlIdleTTL,
 			CleanupInterval:  rlCleanupInterval,
+		},
+		Docker: DockerConfig{
+			Host:              strings.TrimSpace(os.Getenv("DOCKER_HOST")),
+			Network:           getEnv("DOCKER_NETWORK", "athena-net"),
+			ReconcileInterval: reconcileInterval,
+		},
+		Secrets: SecretsConfig{
+			KeyPath: strings.TrimSpace(os.Getenv("ATHENA_SECRETS_KEY_PATH")),
 		},
 	}, nil
 }
