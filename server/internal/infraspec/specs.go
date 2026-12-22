@@ -96,6 +96,48 @@ func Catalog() []Spec {
 				},
 			},
 		},
+		{
+			ID:               "redis",
+			Name:             "Redis",
+			Category:         "cache",
+			Description:      "In-memory data store with optional AOF persistence to /data.",
+			Image:            "redis:8-alpine",
+			SupportsReplicas: false,
+			DefaultReplicas:  1,
+			Ports: []PortSpec{
+				{
+					ContainerPort: 6379,
+					HostPort:      intPtr(6379),
+					Protocol:      "tcp",
+					Label:         "Redis",
+				},
+			},
+			Volumes: []VolumeSpec{
+				{
+					Name:          "redisdata",
+					ContainerPath: "/data",
+					Label:         "Redis AOF data",
+				},
+			},
+			EnvFields: []EnvFieldSpec{
+				{
+					Key:         "REDIS_PASSWORD",
+					Label:       "Password",
+					Description: "Stored encrypted with AES-256-GCM and enforced via --requirepass.",
+					Placeholder: "Enter a strong password",
+					Required:    true,
+					IsSecret:    true,
+				},
+				{
+					Key:          "REDIS_AOF_ENABLED",
+					Label:        "Persistence (AOF)",
+					Description:  "Use 'yes' to mount a persistent volume at /data, or 'no' for ephemeral in-memory mode.",
+					DefaultValue: "yes",
+					Required:     true,
+					IsSecret:     false,
+				},
+			},
+		},
 	}
 }
 

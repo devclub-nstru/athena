@@ -5,6 +5,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Select } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { getApiErrorMessage } from "@/lib/api";
 import {
@@ -120,6 +121,9 @@ export function CreateInfraModal({
       ? Math.max(1, Number.parseInt(replicas, 10) || 1)
       : 1;
 
+    const aofDisabled =
+      activeSpec.id === "redis" && envValues["REDIS_AOF_ENABLED"] === "no";
+
     try {
       const created = await mutation.mutateAsync({
         spec_id: activeSpec.id,
@@ -128,10 +132,12 @@ export function CreateInfraModal({
         image: activeSpec.image,
         desired_replicas: desiredReplicas,
         ports,
-        volumes: activeSpec.volumes?.map((v) => ({
-          name: v.name,
-          container_path: v.container_path,
-        })),
+        volumes: aofDisabled
+          ? []
+          : activeSpec.volumes?.map((v) => ({
+              name: v.name,
+              container_path: v.container_path,
+            })),
         env: activeSpec.env_fields.map((f) => ({
           key: f.key,
           value: envValues[f.key] ?? "",
@@ -292,24 +298,29 @@ export function CreateInfraModal({
                 </div>
               )}
 
-              {activeSpec.volumes && activeSpec.volumes.length > 0 && (
-                <div className="space-y-2">
-                  <span className="block text-xs text-muted">
-                    Persistent volumes
-                  </span>
-                  {activeSpec.volumes.map((v) => (
-                    <div
-                      key={v.name}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-background px-3 py-2 font-mono text-[11px]"
-                    >
-                      <span className="text-foreground">
-                        {v.label} ({v.name})
-                      </span>
-                      <span className="text-subtle">{v.container_path}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
+              {activeSpec.volumes &&
+                activeSpec.volumes.length > 0 &&
+                !(
+                  activeSpec.id === "redis" &&
+                  envValues["REDIS_AOF_ENABLED"] === "no"
+                ) && (
+                  <div className="space-y-2">
+                    <span className="block text-xs text-muted">
+                      Persistent volumes
+                    </span>
+                    {activeSpec.volumes.map((v) => (
+                      <div
+                        key={v.name}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-background px-3 py-2 font-mono text-[11px]"
+                      >
+                        <span className="text-foreground">
+                          {v.label} ({v.name})
+                        </span>
+                        <span className="text-subtle">{v.container_path}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
               {activeSpec.supports_replicas && (
                 <div className="space-y-1.5">
@@ -369,41 +380,64 @@ export function CreateInfraModal({
                         )}
                       </div>
 
-                      <div className="relative flex items-center">
-                        <input
-                          id={`infra-env-${field.key}`}
-                          type={isVisible ? "text" : "password"}
-                          value={envValues[field.key] ?? ""}
-                          onChange={(e) => {
+                      {field.key === "REDIS_AOF_ENABLED" ? (
+                        <Select
+                          value={envValues[field.key] ?? "yes"}
+                          onChange={(val) =>
                             setEnvValues((prev) => ({
                               ...prev,
-                              [field.key]: e.target.value,
-                            }));
-                            setLocalError(null);
-                          }}
-                          placeholder={field.placeholder}
-                          className="h-9 w-full rounded-md border border-border bg-background px-3 pr-9 font-mono text-xs text-foreground placeholder:text-subtle focus:border-border-strong focus:outline-none"
+                              [field.key]: val,
+                            }))
+                          }
+                          ariaLabel="Redis persistence mode"
+                          options={[
+                            {
+                              value: "yes",
+                              label: "Persistent AOF (mounts /data volume)",
+                            },
+                            {
+                              value: "no",
+                              label: "Ephemeral in-memory (no volume)",
+                            },
+                          ]}
                         />
-                        {field.is_secret && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setRevealed((prev) => ({
+                      ) : (
+                        <div className="relative flex items-center">
+                          <input
+                            id={`infra-env-${field.key}`}
+                            type={isVisible ? "text" : "password"}
+                            value={envValues[field.key] ?? ""}
+                            onChange={(e) => {
+                              setEnvValues((prev) => ({
                                 ...prev,
-                                [field.key]: !prev[field.key],
-                              }))
-                            }
-                            aria-label={isVisible ? "Hide value" : "Show value"}
-                            className="absolute right-2 rounded p-1 text-subtle hover:text-foreground cursor-pointer"
-                          >
-                            {isVisible ? (
-                              <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
-                            ) : (
-                              <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                            )}
-                          </button>
-                        )}
-                      </div>
+                                [field.key]: e.target.value,
+                              }));
+                              setLocalError(null);
+                            }}
+                            placeholder={field.placeholder}
+                            className="h-9 w-full rounded-md border border-border bg-background px-3 pr-9 font-mono text-xs text-foreground placeholder:text-subtle focus:border-border-strong focus:outline-none"
+                          />
+                          {field.is_secret && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setRevealed((prev) => ({
+                                  ...prev,
+                                  [field.key]: !prev[field.key],
+                                }))
+                              }
+                              aria-label={isVisible ? "Hide value" : "Show value"}
+                              className="absolute right-2 rounded p-1 text-subtle hover:text-foreground cursor-pointer"
+                            >
+                              {isVisible ? (
+                                <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                              ) : (
+                                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      )}
                       {field.description && (
                         <p className="text-[11px] text-subtle">
                           {field.description}

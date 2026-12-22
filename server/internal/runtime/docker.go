@@ -296,6 +296,10 @@ func (d *DockerClient) CreateAndStartContainer(ctx context.Context, spec Contain
 		},
 	}
 
+	if len(spec.Cmd) > 0 {
+		body["Cmd"] = spec.Cmd
+	}
+
 	if spec.Network != "" {
 		aliases := spec.Aliases
 		if len(aliases) == 0 && spec.WorkloadName != "" {

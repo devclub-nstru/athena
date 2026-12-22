@@ -36,6 +36,7 @@ func WorkloadRoutes(svc *Service) chi.Router {
 	r.Get("/{id}/logs/stream", h.StreamLogs)
 	r.Get("/{id}/databases", h.ListDatabases)
 	r.Get("/{id}/pg-roles", h.ListRoles)
+	r.Get("/{id}/redis/info", h.GetRedisInfo)
 	r.Get("/{id}/graph", h.GetGraph)
 
 	r.Group(func(dev chi.Router) {
@@ -50,6 +51,7 @@ func WorkloadRoutes(svc *Service) chi.Router {
 		dev.Post("/{id}/pg-roles", h.CreateRole)
 		dev.Patch("/{id}/pg-roles/{role}/password", h.UpdateRolePassword)
 		dev.Delete("/{id}/pg-roles/{role}", h.DropRole)
+		dev.Post("/{id}/redis/flush", h.FlushRedis)
 		dev.Put("/{id}/env", h.SetEnv)
 		dev.Delete("/{id}/env/{key}", h.DeleteEnv)
 		dev.Post("/{id}/env/{key}/reveal", h.RevealEnv)

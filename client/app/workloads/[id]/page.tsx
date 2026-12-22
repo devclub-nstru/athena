@@ -14,6 +14,7 @@ import { DatabasesCard } from "@/components/workloads/databases-card";
 import { EnvTab } from "@/components/workloads/env-tab";
 import { LogsTab } from "@/components/workloads/logs-tab";
 import { PgRolesCard } from "@/components/workloads/pg-roles-card";
+import { RedisCard } from "@/components/workloads/redis-card";
 import { WorkloadStatusBadge } from "@/components/workloads/status-badge";
 import { getApiErrorMessage, isUnauthorizedError } from "@/lib/api";
 import {
@@ -654,6 +655,16 @@ function WorkloadDetailContent() {
                         canEdit={canEdit}
                       />
                     </>
+                  )}
+                  {detail.workload.spec_id === "redis" && (
+                    <RedisCard
+                      workloadId={workloadId}
+                      workloadName={detail.workload.name}
+                      workloadSlug={detail.workload.slug}
+                      ports={detail.ports}
+                      isRunning={detail.workload.status === "running"}
+                      canEdit={canEdit}
+                    />
                   )}
                   <div className="space-y-3">
                     <h2 className="text-xs font-medium text-subtle">

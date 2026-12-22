@@ -112,6 +112,21 @@ type UpdatePostgresRolePasswordRequest struct {
 	Password string `json:"password"`
 }
 
+// RedisInfoResponse holds parsed runtime metrics from Redis INFO + DBSIZE.
+type RedisInfoResponse struct {
+	Version          string  `json:"version"`
+	Role             string  `json:"role"`
+	UptimeSeconds    int64   `json:"uptime_seconds"`
+	ConnectedClients int64   `json:"connected_clients"`
+	UsedMemoryBytes  int64   `json:"used_memory_bytes"`
+	UsedMemoryHuman  string  `json:"used_memory_human"`
+	TotalKeys        int64   `json:"total_keys"`
+	KeyspaceHits     int64   `json:"keyspace_hits"`
+	KeyspaceMisses   int64   `json:"keyspace_misses"`
+	HitRatePercent   float64 `json:"hit_rate_percent"`
+	AOFEnabled       bool    `json:"aof_enabled"`
+}
+
 // UpdateWorkloadRequest updates mutable workload properties.
 type UpdateWorkloadRequest struct {
 	Name            *string       `json:"name,omitempty"`

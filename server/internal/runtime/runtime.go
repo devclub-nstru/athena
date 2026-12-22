@@ -31,6 +31,7 @@ type VolumeMount struct {
 type ContainerSpec struct {
 	Name         string
 	Image        string
+	Cmd          []string
 	WorkloadID   string
 	WorkloadName string
 	ReplicaIndex int

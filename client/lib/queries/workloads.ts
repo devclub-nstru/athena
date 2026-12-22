@@ -373,3 +373,48 @@ export function useDropPostgresRoleMutation(workloadId: string) {
     },
   });
 }
+
+export interface RedisInfoResponse {
+  version: string;
+  role: string;
+  uptime_seconds: number;
+  connected_clients: number;
+  used_memory_bytes: number;
+  used_memory_human: string;
+  total_keys: number;
+  keyspace_hits: number;
+  keyspace_misses: number;
+  hit_rate_percent: number;
+  aof_enabled: boolean;
+}
+
+export function useRedisInfoQuery(workloadId: string, enabled = true) {
+  return useQuery<RedisInfoResponse>({
+    queryKey: ["workloads", workloadId, "redis-info"] as const,
+    enabled: enabled && Boolean(workloadId),
+    refetchInterval: 10_000,
+    retry: false,
+    queryFn: async () => {
+      const res = await api.get<RedisInfoResponse>(
+        `/api/workloads/${encodeURIComponent(workloadId)}/redis/info`
+      );
+      return res.data;
+    },
+  });
+}
+
+export function useFlushRedisMutation(workloadId: string) {
+  const queryClient = useQueryClient();
+  return useMutation<void>({
+    mutationFn: async () => {
+      await api.post(
+        `/api/workloads/${encodeURIComponent(workloadId)}/redis/flush`
+      );
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: ["workloads", workloadId, "redis-info"],
+      });
+    },
+  });
+}

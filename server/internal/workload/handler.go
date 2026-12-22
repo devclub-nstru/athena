@@ -314,6 +314,24 @@ func (h *Handler) DropRole(w http.ResponseWriter, r *http.Request) {
 	response.JSON(w, http.StatusOK, map[string]string{"message": "role dropped"})
 }
 
+func (h *Handler) GetRedisInfo(w http.ResponseWriter, r *http.Request) {
+	info, err := h.svc.GetRedisInfo(r.Context(), chi.URLParam(r, "id"))
+	if err != nil {
+		response.Error(w, err)
+		return
+	}
+	response.JSON(w, http.StatusOK, info)
+}
+
+func (h *Handler) FlushRedis(w http.ResponseWriter, r *http.Request) {
+	uid, role := actorFromRequest(r)
+	if err := h.svc.FlushRedis(r.Context(), uid, role, chi.URLParam(r, "id")); err != nil {
+		response.Error(w, err)
+		return
+	}
+	response.JSON(w, http.StatusOK, map[string]string{"message": "redis flushed"})
+}
+
 func (h *Handler) GetGraph(w http.ResponseWriter, r *http.Request) {
 	graph, err := h.svc.GetDependencyGraph(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {

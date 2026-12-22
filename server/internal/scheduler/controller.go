@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -211,16 +212,18 @@ func (c *Controller) reconcileWorkload(
 				continue
 			}
 			name := fmt.Sprintf("athena-%s-%d", w.Slug, idx)
+			cmd, finalVols := buildSpecCommandAndVolumes(w, env, volMounts)
 			spec := runtime.ContainerSpec{
 				Name:         name,
 				Image:        w.Image,
+				Cmd:          cmd,
 				WorkloadID:   w.ID,
 				WorkloadName: w.Slug,
 				ReplicaIndex: idx,
 				Network:      c.network,
 				Env:          env,
 				Ports:        bindings,
-				Volumes:      volMounts,
+				Volumes:      finalVols,
 				Aliases:      []string{w.Slug},
 			}
 			id, err := c.rt.CreateAndStartContainer(ctx, spec)
@@ -289,4 +292,28 @@ func buildPortBindings(ports []workload.Port, bindExplicitHost bool) []runtime.P
 		out = append(out, pb)
 	}
 	return out
+}
+
+// buildSpecCommandAndVolumes customizes startup Cmd and volume mounts for
+// backend-managed infra specs such as Redis.
+func buildSpecCommandAndVolumes(w workload.Workload, env []string, vols []runtime.VolumeMount) ([]string, []runtime.VolumeMount) {
+	if w.SpecID == nil || *w.SpecID != "redis" {
+		return nil, vols
+	}
+	envMap := make(map[string]string, len(env))
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			envMap[k] = v
+		}
+	}
+	cmd := []string{"redis-server"}
+	if pw := envMap["REDIS_PASSWORD"]; pw != "" {
+		cmd = append(cmd, "--requirepass", pw)
+	}
+	aof := strings.ToLower(strings.TrimSpace(envMap["REDIS_AOF_ENABLED"]))
+	if aof == "no" || aof == "false" || aof == "0" {
+		return cmd, nil
+	}
+	cmd = append(cmd, "--appendonly", "yes", "--dir", "/data")
+	return cmd, vols
 }

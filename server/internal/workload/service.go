@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/devclub-nstru/athena/internal/apperror"
@@ -259,9 +260,23 @@ func (s *Service) CreateWorkload(ctx context.Context, actorID, actorRole string,
 		if !spec.SupportsReplicas {
 			req.DesiredReplicas = 1
 		}
+		includeVolumes := true
+		if spec.ID == "redis" {
+			for _, ev := range req.Env {
+				if ev.Key == "REDIS_AOF_ENABLED" {
+					v := strings.ToLower(strings.TrimSpace(ev.Value))
+					if v == "no" || v == "false" || v == "0" {
+						includeVolumes = false
+					}
+					break
+				}
+			}
+		}
 		volumes = make([]VolumeMount, 0, len(spec.Volumes))
-		for _, v := range spec.Volumes {
-			volumes = append(volumes, VolumeMount{Name: v.Name, ContainerPath: v.ContainerPath})
+		if includeVolumes {
+			for _, v := range spec.Volumes {
+				volumes = append(volumes, VolumeMount{Name: v.Name, ContainerPath: v.ContainerPath})
+			}
 		}
 	}
 
@@ -777,6 +792,126 @@ func (s *Service) DropPostgresRole(ctx context.Context, actorID, actorRole, work
 
 func escapePGLiteral(s string) string {
 	return strings.ReplaceAll(s, "'", "''")
+}
+
+// GetRedisInfo queries live metrics from a running Redis workload via redis-cli INFO + DBSIZE.
+func (s *Service) GetRedisInfo(ctx context.Context, workloadID string) (*RedisInfoResponse, error) {
+	containerID, password, err := s.resolveRedisExecTarget(ctx, workloadID)
+	if err != nil {
+		return nil, err
+	}
+
+	args := []string{"redis-cli", "--no-auth-warning"}
+	if password != "" {
+		args = append(args, "-a", password)
+	}
+	infoOut, err := s.rt.ExecInContainer(ctx, containerID, append(append([]string{}, args...), "INFO"))
+	if err != nil {
+		s.logger.Warn("redis INFO failed", "workload_id", workloadID, "error", err)
+		return nil, apperror.ServiceUnavailable("redis_exec_failed", "failed to fetch Redis INFO")
+	}
+
+	kv := make(map[string]string)
+	for _, line := range strings.Split(infoOut, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, ":"); ok {
+			kv[k] = v
+		}
+	}
+
+	var totalKeys int64
+	if dbsizeOut, err := s.rt.ExecInContainer(ctx, containerID, append(append([]string{}, args...), "DBSIZE")); err == nil {
+		totalKeys, _ = strconv.ParseInt(strings.TrimSpace(dbsizeOut), 10, 64)
+	}
+
+	uptime, _ := strconv.ParseInt(kv["uptime_in_seconds"], 10, 64)
+	clients, _ := strconv.ParseInt(kv["connected_clients"], 10, 64)
+	memBytes, _ := strconv.ParseInt(kv["used_memory"], 10, 64)
+	hits, _ := strconv.ParseInt(kv["keyspace_hits"], 10, 64)
+	misses, _ := strconv.ParseInt(kv["keyspace_misses"], 10, 64)
+
+	hitRate := 0.0
+	if hits+misses > 0 {
+		hitRate = float64(hits) / float64(hits+misses) * 100.0
+	}
+
+	return &RedisInfoResponse{
+		Version:          kv["redis_version"],
+		Role:             kv["role"],
+		UptimeSeconds:    uptime,
+		ConnectedClients: clients,
+		UsedMemoryBytes:  memBytes,
+		UsedMemoryHuman:  kv["used_memory_human"],
+		TotalKeys:        totalKeys,
+		KeyspaceHits:     hits,
+		KeyspaceMisses:   misses,
+		HitRatePercent:   hitRate,
+		AOFEnabled:       kv["aof_enabled"] == "1",
+	}, nil
+}
+
+// FlushRedis executes FLUSHALL on a running Redis workload and records an audit event.
+func (s *Service) FlushRedis(ctx context.Context, actorID, actorRole, workloadID string) error {
+	containerID, password, err := s.resolveRedisExecTarget(ctx, workloadID)
+	if err != nil {
+		return err
+	}
+	args := []string{"redis-cli", "--no-auth-warning"}
+	if password != "" {
+		args = append(args, "-a", password)
+	}
+	args = append(args, "FLUSHALL")
+
+	if _, err := s.rt.ExecInContainer(ctx, containerID, args); err != nil {
+		s.logger.Warn("redis FLUSHALL failed", "workload_id", workloadID, "error", err)
+		return apperror.ServiceUnavailable("redis_exec_failed", "failed to flush Redis")
+	}
+	s.recordAudit(ctx, audit.Event{
+		Action:     audit.ActionWorkloadUpdated,
+		Outcome:    audit.OutcomeSuccess,
+		ActorID:    actorID,
+		ActorRole:  actorRole,
+		TargetType: audit.TargetWorkload,
+		TargetID:   workloadID,
+		Metadata:   map[string]any{"redis_action": "flushall"},
+	})
+	return nil
+}
+
+func (s *Service) resolveRedisExecTarget(ctx context.Context, workloadID string) (containerID, password string, err error) {
+	if s.rt == nil || !s.rt.IsHealthy() {
+		return "", "", apperror.ServiceUnavailable("docker_unavailable", "Docker daemon is unreachable")
+	}
+	wl, err := s.repo.FindWorkloadByID(ctx, workloadID)
+	if errors.Is(err, ErrNotFound) {
+		return "", "", apperror.NotFound("workload_not_found", "workload not found")
+	}
+	if err != nil {
+		return "", "", apperror.Internal("failed to load workload")
+	}
+	if wl.SpecID == nil || *wl.SpecID != "redis" {
+		return "", "", apperror.BadRequest("not_redis", "Redis controls are only available for Redis workloads")
+	}
+	instances, err := s.repo.ListInstances(ctx, workloadID)
+	if err != nil || len(instances) == 0 {
+		return "", "", apperror.Conflict("no_running_instance", "Redis container is not running yet")
+	}
+	containerID = instances[0].ContainerID
+
+	if recs, err := s.repo.ListEnvVars(ctx, workloadID); err == nil {
+		for _, rec := range recs {
+			if rec.Key == "REDIS_PASSWORD" {
+				if v, decErr := s.cipher.Decrypt(rec.ValueEncrypted); decErr == nil {
+					password = v
+				}
+				break
+			}
+		}
+	}
+	return containerID, password, nil
 }
 
 func (s *Service) resolvePostgresExecTarget(ctx context.Context, workloadID string) (containerID, pgUser, pgDB string, err error) {
