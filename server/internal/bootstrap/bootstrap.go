@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/devclub-nstru/athena/internal/application"
+	"github.com/devclub-nstru/athena/internal/audit"
 	"github.com/devclub-nstru/athena/internal/auth"
 	"github.com/devclub-nstru/athena/internal/config"
 	"github.com/devclub-nstru/athena/internal/database"
@@ -30,6 +31,9 @@ func New(ctx context.Context) (*application.App, *http.Server, error) {
 		return nil, nil, fmt.Errorf("init database: %w", err)
 	}
 
+	auditRepo := audit.NewPostgresRepository(db.Pool)
+	auditSvc := audit.NewService(auditRepo, logger)
+
 	var authSvc *auth.Service
 	if cfg.Auth.HasPrivateKey() {
 		signer, err := auth.LoadKeySigner(cfg.Auth.PrivateKeyPath, cfg.Auth.PreviousPublicKeyPaths...)
@@ -39,6 +43,7 @@ func New(ctx context.Context) (*application.App, *http.Server, error) {
 		}
 		repo := auth.NewPostgresRepository(db.Pool)
 		authSvc = auth.NewService(cfg, repo, signer, logger)
+		authSvc.SetAuditor(auditSvc)
 		logger.Info("auth signing keys loaded",
 			"active_kid", signer.ActiveKeyID(),
 			"trusted_keys", signer.TrustedKeyCount(),
@@ -64,7 +69,7 @@ func New(ctx context.Context) (*application.App, *http.Server, error) {
 		IdleTTL:    cfg.RateLimit.IdleTTL,
 	})
 
-	app := application.New(cfg, logger, db, authSvc, unauthLimiter, authLimiter)
+	app := application.New(cfg, logger, db, authSvc, auditSvc, unauthLimiter, authLimiter)
 	handler := router.New(app)
 
 	srv := &http.Server{

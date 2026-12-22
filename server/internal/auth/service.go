@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/devclub-nstru/athena/internal/apperror"
+	"github.com/devclub-nstru/athena/internal/audit"
 	"github.com/devclub-nstru/athena/internal/config"
 )
 
@@ -24,6 +25,7 @@ type Service struct {
 	repo   Repository
 	signer *KeySigner
 	kael   *KaelClient
+	audit  *audit.Service
 	logger *slog.Logger
 }
 
@@ -41,6 +43,23 @@ func NewService(cfg *config.Config, repo Repository, signer *KeySigner, logger *
 		kael:   kael,
 		logger: logger,
 	}
+}
+
+// SetAuditor attaches the audit service used to record typed security events.
+func (s *Service) SetAuditor(a *audit.Service) {
+	s.audit = a
+}
+
+// FrontendURL returns the configured frontend origin URL (or "" if unset).
+func (s *Service) FrontendURL() string {
+	return s.cfg.FrontendURL
+}
+
+func (s *Service) recordAudit(ctx context.Context, e audit.Event) {
+	if s.audit == nil {
+		return
+	}
+	s.audit.Record(ctx, e)
 }
 
 // IsProduction reports whether the server runs in production mode.
@@ -113,6 +132,18 @@ func (s *Service) CompleteKaelCallback(
 		return nil, err
 	}
 	result.RefreshToken = tokens.RefreshToken
+	s.recordAudit(ctx, audit.Event{
+		Action:     audit.ActionLoginKael,
+		Outcome:    audit.OutcomeSuccess,
+		ActorID:    user.ID,
+		ActorRole:  string(user.Role),
+		TargetType: audit.TargetSession,
+		TargetID:   result.SessionID,
+		SessionID:  result.SessionID,
+		DeviceID:   result.DeviceID,
+		IPAddress:  meta.IPAddress,
+		UserAgent:  meta.UserAgent,
+	})
 	return result, nil
 }
 
@@ -125,11 +156,29 @@ func (s *Service) LoginWithBackupKey(ctx context.Context, pemContent string, met
 
 	payload, fingerprint, err := s.signer.VerifyBackupKey(pemContent)
 	if err != nil {
+		s.recordAudit(ctx, audit.Event{
+			Action:    audit.ActionLoginBackupKey,
+			Outcome:   audit.OutcomeFailure,
+			DeviceID:  meta.DeviceID,
+			IPAddress: meta.IPAddress,
+			UserAgent: meta.UserAgent,
+			Reason:    err.Error(),
+		})
 		return nil, apperror.Unauthorized("invalid_backup_key", err.Error())
 	}
 
 	record, err := s.repo.FindActiveBackupKeyByKeyID(ctx, payload.KeyID)
 	if errors.Is(err, ErrNotFound) {
+		s.recordAudit(ctx, audit.Event{
+			Action:     audit.ActionLoginBackupKey,
+			Outcome:    audit.OutcomeDenied,
+			TargetType: audit.TargetBackupKey,
+			TargetID:   payload.KeyID,
+			DeviceID:   meta.DeviceID,
+			IPAddress:  meta.IPAddress,
+			UserAgent:  meta.UserAgent,
+			Reason:     "backup_key_revoked_or_expired",
+		})
 		return nil, apperror.Unauthorized("backup_key_revoked", "backup key is invalid, expired, or revoked")
 	}
 	if err != nil {
@@ -154,7 +203,24 @@ func (s *Service) LoginWithBackupKey(ctx context.Context, pemContent string, met
 	}
 
 	_ = s.repo.TouchBackupKey(ctx, record.ID)
-	return s.createSession(ctx, user, MethodBackupKey, nil, nil, backupKeySessionTTL, meta)
+	result, err := s.createSession(ctx, user, MethodBackupKey, nil, nil, backupKeySessionTTL, meta)
+	if err != nil {
+		return nil, err
+	}
+	s.recordAudit(ctx, audit.Event{
+		Action:     audit.ActionLoginBackupKey,
+		Outcome:    audit.OutcomeSuccess,
+		ActorID:    user.ID,
+		ActorRole:  string(user.Role),
+		TargetType: audit.TargetSession,
+		TargetID:   result.SessionID,
+		SessionID:  result.SessionID,
+		DeviceID:   result.DeviceID,
+		IPAddress:  meta.IPAddress,
+		UserAgent:  meta.UserAgent,
+		Metadata:   map[string]any{"key_id": record.KeyID},
+	})
+	return result, nil
 }
 
 // AuthenticateSession verifies the signed session cookie token, confirms the
@@ -199,6 +265,16 @@ func (s *Service) AuthenticateSession(ctx context.Context, rawToken, cookieDevic
 			"user_id", sess.UserID,
 		)
 		_ = s.repo.RevokeSession(ctx, sess.ID)
+		s.recordAudit(ctx, audit.Event{
+			Action:     audit.ActionSessionDeviceMismatch,
+			Outcome:    audit.OutcomeDenied,
+			ActorID:    sess.UserID,
+			TargetType: audit.TargetSession,
+			TargetID:   sess.ID,
+			SessionID:  sess.ID,
+			DeviceID:   cookieDeviceID,
+			Reason:     "device_mismatch",
+		})
 		return nil, apperror.Unauthorized("device_mismatch", "device verification failed; session revoked")
 	}
 
@@ -274,6 +350,14 @@ func (s *Service) Logout(ctx context.Context, rawSessionToken string) (*LogoutRe
 		s.logger.Error("revoke session failed", "error", err)
 		return nil, apperror.Internal("failed to revoke session")
 	}
+	s.recordAudit(ctx, audit.Event{
+		Action:     audit.ActionLogout,
+		Outcome:    audit.OutcomeSuccess,
+		ActorID:    claims.UserID,
+		TargetType: audit.TargetSession,
+		TargetID:   claims.SessionID,
+		SessionID:  claims.SessionID,
+	})
 	return resp, nil
 }
 
@@ -297,12 +381,24 @@ func (s *Service) HandleBackchannelLogout(ctx context.Context, logoutToken strin
 			s.logger.Error("revoke sessions by kael sid failed", "error", err)
 			return apperror.Internal("failed to revoke sessions")
 		}
+		s.recordAudit(ctx, audit.Event{
+			Action:     audit.ActionBackchannelLogout,
+			Outcome:    audit.OutcomeSuccess,
+			TargetType: audit.TargetSession,
+			TargetID:   claims.SessionID,
+		})
 		return nil
 	}
 	if err := s.repo.RevokeSessionsByKaelSub(ctx, claims.Subject); err != nil {
 		s.logger.Error("revoke sessions by kael sub failed", "error", err)
 		return apperror.Internal("failed to revoke sessions")
 	}
+	s.recordAudit(ctx, audit.Event{
+		Action:     audit.ActionBackchannelLogout,
+		Outcome:    audit.OutcomeSuccess,
+		TargetType: audit.TargetUser,
+		TargetID:   claims.Subject,
+	})
 	return nil
 }
 
@@ -341,6 +437,14 @@ func (s *Service) IssueBackupKey(ctx context.Context, userID string, req CreateB
 		return nil, apperror.Internal("failed to save backup key")
 	}
 
+	s.recordAudit(ctx, audit.Event{
+		Action:     audit.ActionBackupKeyIssued,
+		Outcome:    audit.OutcomeSuccess,
+		ActorID:    userID,
+		TargetType: audit.TargetBackupKey,
+		TargetID:   record.ID,
+		Metadata:   map[string]any{"name": record.Name, "key_id": record.KeyID},
+	})
 	return &CreateBackupKeyResponse{Key: *record, PEM: pemStr}, nil
 }
 
@@ -367,6 +471,13 @@ func (s *Service) RevokeBackupKey(ctx context.Context, keyID, userID string) err
 		s.logger.Error("revoke backup key failed", "error", err)
 		return apperror.Internal("failed to revoke backup key")
 	}
+	s.recordAudit(ctx, audit.Event{
+		Action:     audit.ActionBackupKeyRevoked,
+		Outcome:    audit.OutcomeSuccess,
+		ActorID:    userID,
+		TargetType: audit.TargetBackupKey,
+		TargetID:   keyID,
+	})
 	return nil
 }
 
@@ -427,6 +538,15 @@ func (s *Service) BootstrapAdmin(
 		return nil, nil, apperror.Internal("failed to save backup key")
 	}
 
+	s.recordAudit(ctx, audit.Event{
+		Action:     audit.ActionAdminBootstrapped,
+		Outcome:    audit.OutcomeSuccess,
+		ActorID:    user.ID,
+		ActorRole:  string(user.Role),
+		TargetType: audit.TargetUser,
+		TargetID:   user.ID,
+		Metadata:   map[string]any{"email": user.Email, "key_id": record.KeyID, "force": force},
+	})
 	return user, &CreateBackupKeyResponse{Key: *record, PEM: pemStr}, nil
 }
 
@@ -466,6 +586,13 @@ func (s *Service) UpdateUserRole(ctx context.Context, targetUserID string, newRo
 		s.logger.Error("update user role failed", "error", err)
 		return nil, apperror.Internal("failed to update user role")
 	}
+	s.recordAudit(ctx, audit.Event{
+		Action:     audit.ActionUserRoleChanged,
+		Outcome:    audit.OutcomeSuccess,
+		TargetType: audit.TargetUser,
+		TargetID:   targetUserID,
+		Metadata:   map[string]any{"from": string(target.Role), "to": string(newRole)},
+	})
 	return updated, nil
 }
 
@@ -498,6 +625,13 @@ func (s *Service) UpdateUserStatus(ctx context.Context, targetUserID string, isA
 			s.logger.Error("revoke disabled user sessions failed", "error", err)
 		}
 	}
+	s.recordAudit(ctx, audit.Event{
+		Action:     audit.ActionUserStatusChanged,
+		Outcome:    audit.OutcomeSuccess,
+		TargetType: audit.TargetUser,
+		TargetID:   targetUserID,
+		Metadata:   map[string]any{"from": target.IsActive, "to": isActive},
+	})
 	return updated, nil
 }
 
@@ -554,6 +688,14 @@ func (s *Service) RevokeUserSession(ctx context.Context, sessionID, userID strin
 		s.logger.Error("revoke user session failed", "error", err)
 		return apperror.Internal("failed to revoke session")
 	}
+	s.recordAudit(ctx, audit.Event{
+		Action:     audit.ActionSessionRevoked,
+		Outcome:    audit.OutcomeSuccess,
+		ActorID:    userID,
+		TargetType: audit.TargetSession,
+		TargetID:   sessionID,
+		SessionID:  sessionID,
+	})
 	return nil
 }
 
@@ -565,6 +707,14 @@ func (s *Service) RevokeAllUserSessions(ctx context.Context, userID, keepSession
 		s.logger.Error("revoke all user sessions failed", "error", err)
 		return 0, apperror.Internal("failed to revoke sessions")
 	}
+	s.recordAudit(ctx, audit.Event{
+		Action:     audit.ActionSessionsRevokedAll,
+		Outcome:    audit.OutcomeSuccess,
+		ActorID:    userID,
+		TargetType: audit.TargetUser,
+		TargetID:   userID,
+		Metadata:   map[string]any{"revoked_count": count, "kept_current": keepSessionID != ""},
+	})
 	return count, nil
 }
 

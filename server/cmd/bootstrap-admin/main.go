@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/devclub-nstru/athena/internal/audit"
 	"github.com/devclub-nstru/athena/internal/auth"
 	"github.com/devclub-nstru/athena/internal/config"
 	"github.com/devclub-nstru/athena/internal/database"
@@ -73,8 +74,10 @@ func run() error {
 		return fmt.Errorf("connect database: %w", err)
 	}
 
+	auditSvc := audit.NewService(audit.NewPostgresRepository(db.Pool), logger)
 	repo := auth.NewPostgresRepository(db.Pool)
 	svc := auth.NewService(cfg, repo, signer, logger)
+	svc.SetAuditor(auditSvc)
 
 	user, keyResp, err := svc.BootstrapAdmin(ctx, *email, *name, *keyName, expiresAt, *force)
 	if err != nil {

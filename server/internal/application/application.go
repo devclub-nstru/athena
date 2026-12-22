@@ -3,6 +3,7 @@ package application
 import (
 	"log/slog"
 
+	"github.com/devclub-nstru/athena/internal/audit"
 	"github.com/devclub-nstru/athena/internal/auth"
 	"github.com/devclub-nstru/athena/internal/config"
 	"github.com/devclub-nstru/athena/internal/database"
@@ -16,6 +17,7 @@ type App struct {
 	Logger        *slog.Logger
 	DB            *database.DB
 	Auth          *auth.Service
+	Audit         *audit.Service
 	UnauthLimiter *ratelimit.Limiter
 	AuthLimiter   *ratelimit.Limiter
 }
@@ -26,6 +28,7 @@ func New(
 	logger *slog.Logger,
 	db *database.DB,
 	authSvc *auth.Service,
+	auditSvc *audit.Service,
 	unauthLimiter *ratelimit.Limiter,
 	authLimiter *ratelimit.Limiter,
 ) *App {
@@ -34,6 +37,7 @@ func New(
 		Logger:        logger,
 		DB:            db,
 		Auth:          authSvc,
+		Audit:         auditSvc,
 		UnauthLimiter: unauthLimiter,
 		AuthLimiter:   authLimiter,
 	}

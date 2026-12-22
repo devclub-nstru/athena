@@ -13,12 +13,13 @@ import (
 
 // Config holds all runtime configuration loaded from environment variables.
 type Config struct {
-	Env       string
-	HTTP      HTTPConfig
-	Database  DatabaseConfig
-	Kael      KaelConfig
-	Auth      AuthConfig
-	RateLimit RateLimitConfig
+	Env         string
+	FrontendURL string
+	HTTP        HTTPConfig
+	Database    DatabaseConfig
+	Kael        KaelConfig
+	Auth        AuthConfig
+	RateLimit   RateLimitConfig
 }
 
 // RateLimitConfig holds in-memory token bucket rate limit settings.
@@ -221,7 +222,8 @@ func Load() (*Config, error) {
 	}
 
 	return &Config{
-		Env: getEnv("APP_ENV", "development"),
+		Env:         getEnv("APP_ENV", "development"),
+		FrontendURL: strings.TrimRight(strings.TrimSpace(os.Getenv("FRONTEND_URL")), "/"),
 		HTTP: HTTPConfig{
 			Port:            port,
 			ReadTimeout:     readTimeout,

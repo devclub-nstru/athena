@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -50,6 +51,8 @@ func (h *Handler) KaelLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 // KaelCallback completes the Kael OIDC login callback.
+// When FRONTEND_URL is configured, redirects to the frontend on success or
+// FRONTEND_URL/login?error=... on failure; otherwise returns JSON.
 func (h *Handler) KaelCallback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	expectedState := readCookie(r, kaelStateCookieName)
@@ -65,6 +68,9 @@ func (h *Handler) KaelCallback(w http.ResponseWriter, r *http.Request) {
 		if desc == "" {
 			desc = "Kael authorization failed"
 		}
+		if h.redirectError(w, r, errCode) {
+			return
+		}
 		response.Error(w, apperror.Unauthorized(errCode, desc))
 		return
 	}
@@ -79,12 +85,29 @@ func (h *Handler) KaelCallback(w http.ResponseWriter, r *http.Request) {
 		requestMeta(r),
 	)
 	if err != nil {
+		if h.redirectError(w, r, "auth_failed") {
+			return
+		}
 		response.Error(w, err)
 		return
 	}
 
 	h.setAuthCookies(w, result)
+	if front := h.svc.FrontendURL(); front != "" {
+		http.Redirect(w, r, front+"/", http.StatusFound)
+		return
+	}
 	response.JSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) redirectError(w http.ResponseWriter, r *http.Request, code string) bool {
+	front := h.svc.FrontendURL()
+	if front == "" {
+		return false
+	}
+	target := front + "/login?error=" + url.QueryEscape(code)
+	http.Redirect(w, r, target, http.StatusFound)
+	return true
 }
 
 // BackupKeyLogin authenticates using a signed ATHENA BACKUP KEY PEM provided

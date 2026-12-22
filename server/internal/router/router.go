@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/devclub-nstru/athena/internal/application"
+	"github.com/devclub-nstru/athena/internal/audit"
 	"github.com/devclub-nstru/athena/internal/auth"
 	"github.com/devclub-nstru/athena/internal/health"
 	appmiddleware "github.com/devclub-nstru/athena/internal/middleware"
@@ -30,10 +31,22 @@ func New(app *application.App) *chi.Mux {
 		protected.Use(appmiddleware.RequireAuthConfigured(app))
 		if app.Auth != nil {
 			protected.Mount("/api/auth", auth.Routes(app.Auth, app.UnauthLimiter, app.AuthLimiter))
+
+			if app.Audit != nil {
+				auditHandler := audit.NewHandler(app.Audit)
+				protected.Group(func(admin chi.Router) {
+					admin.Use(auth.RequireAuth(app.Auth))
+					admin.Use(ratelimit.Authenticated(app.AuthLimiter, auth.UserIDFromRequest))
+					admin.Use(auth.RequireRole(auth.RoleAdmin))
+					admin.Get("/api/audit/logs", auditHandler.List)
+				})
+			}
 		} else {
-			// When auth is disabled, match /api/auth/* so the middleware rejects it with 503.
+			// When auth is disabled, match /api/auth/* and /api/audit/* so the middleware rejects with 503.
 			protected.With(ratelimit.Unauthenticated(app.UnauthLimiter)).
 				HandleFunc("/api/auth/*", func(_ http.ResponseWriter, _ *http.Request) {})
+			protected.With(ratelimit.Unauthenticated(app.UnauthLimiter)).
+				HandleFunc("/api/audit/*", func(_ http.ResponseWriter, _ *http.Request) {})
 		}
 	})
 
