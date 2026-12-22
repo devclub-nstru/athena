@@ -9,6 +9,7 @@ import (
 	"github.com/devclub-nstru/athena/internal/health"
 	appmiddleware "github.com/devclub-nstru/athena/internal/middleware"
 	"github.com/devclub-nstru/athena/internal/ratelimit"
+	"github.com/devclub-nstru/athena/internal/telemetry"
 	"github.com/devclub-nstru/athena/internal/workload"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -38,6 +39,12 @@ func New(app *application.App) *chi.Mux {
 				authed.Use(auth.RequireAuth(app.Auth))
 				authed.Use(ratelimit.Authenticated(app.AuthLimiter, auth.UserIDFromRequest))
 
+				if app.Telemetry != nil {
+					telHandler := telemetry.NewHandler(app.Telemetry)
+					authed.With(auth.RequireRole(auth.RoleDeveloper, auth.RoleAdmin)).
+						Get("/api/telemetry/overview", telHandler.Overview)
+				}
+
 				if app.Workloads != nil {
 					authed.Mount("/api/projects", workload.ProjectRoutes(app.Workloads))
 					authed.Mount("/api/workloads", workload.WorkloadRoutes(app.Workloads))
@@ -61,6 +68,7 @@ func New(app *application.App) *chi.Mux {
 			noop := func(_ http.ResponseWriter, _ *http.Request) {}
 			protected.With(rl).HandleFunc("/api/auth/*", noop)
 			protected.With(rl).HandleFunc("/api/audit/*", noop)
+			protected.With(rl).HandleFunc("/api/telemetry/*", noop)
 			protected.With(rl).HandleFunc("/api/projects/*", noop)
 			protected.With(rl).HandleFunc("/api/workloads/*", noop)
 		}

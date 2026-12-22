@@ -139,3 +139,82 @@ export interface AuditListResponse {
   limit: number;
   offset: number;
 }
+
+export interface HostMetrics {
+  cpu_percent: number;
+  cpu_cores: number;
+  memory_used_bytes: number;
+  memory_total_bytes: number;
+  memory_percent: number;
+  disk_used_bytes: number;
+  disk_total_bytes: number;
+  disk_percent: number;
+  net_rx_bytes: number;
+  net_tx_bytes: number;
+  net_rx_bps: number;
+  net_tx_bps: number;
+  uptime_seconds: number;
+}
+
+export interface AggregateStats {
+  cpu_percent: number;
+  memory_bytes: number;
+  net_rx_bytes: number;
+  net_tx_bytes: number;
+  block_read_bytes: number;
+  block_write_bytes: number;
+}
+
+export interface ContainerTelemetry {
+  id: string;
+  name: string;
+  image: string;
+  managed: boolean;
+  workload_id?: string;
+  workload_name?: string;
+  replica_index: number;
+  state: string;
+  health_status: string;
+  host_ports: number[];
+  cpu_percent: number;
+  memory_usage_bytes: number;
+  memory_limit_bytes: number;
+  net_rx_bytes: number;
+  net_tx_bytes: number;
+  block_read_bytes: number;
+  block_write_bytes: number;
+}
+
+export interface DockerSummary {
+  available: boolean;
+  version?: string;
+  os?: string;
+  arch?: string;
+  ncpus: number;
+  mem_total_bytes: number;
+  total_containers: number;
+  running_containers: number;
+  managed_count: number;
+  unmanaged_count: number;
+  managed_stats: AggregateStats;
+  unmanaged_stats: AggregateStats;
+  combined_stats: AggregateStats;
+  containers: ContainerTelemetry[];
+}
+
+export interface HistoryPoint {
+  timestamp: string;
+  cpu_percent: number;
+  memory_percent: number;
+  net_rx_bps: number;
+  net_tx_bps: number;
+  docker_cpu_percent: number;
+  docker_memory_bytes: number;
+}
+
+export interface TelemetryOverviewResponse {
+  timestamp: string;
+  host: HostMetrics;
+  docker: DockerSummary;
+  history: HistoryPoint[];
+}

@@ -49,6 +49,15 @@ func (f *fakeRuntime) ListManagedContainers(_ context.Context) ([]runtime.Contai
 	}
 	return out, nil
 }
+func (f *fakeRuntime) ListAllContainers(ctx context.Context) ([]runtime.ContainerInfo, error) {
+	return f.ListManagedContainers(ctx)
+}
+func (f *fakeRuntime) InspectDaemonInfo(_ context.Context) (*runtime.DaemonInfo, error) {
+	return &runtime.DaemonInfo{}, nil
+}
+func (f *fakeRuntime) GetContainerStats(_ context.Context, _ string) (*runtime.ContainerStats, error) {
+	return &runtime.ContainerStats{}, nil
+}
 
 type fakeStore struct {
 	workload.Repository

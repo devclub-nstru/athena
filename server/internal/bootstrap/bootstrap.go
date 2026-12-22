@@ -17,6 +17,7 @@ import (
 	"github.com/devclub-nstru/athena/internal/router"
 	"github.com/devclub-nstru/athena/internal/runtime"
 	"github.com/devclub-nstru/athena/internal/scheduler"
+	"github.com/devclub-nstru/athena/internal/telemetry"
 	"github.com/devclub-nstru/athena/internal/workload"
 )
 
@@ -76,6 +77,8 @@ func New(ctx context.Context) (*application.App, *http.Server, error) {
 		return nil, nil, fmt.Errorf("init docker runtime: %w", err)
 	}
 
+	telemetryCollector := telemetry.NewCollector(dockerClient, telemetry.DefaultSampleInterval, logger)
+
 	workloadRepo := workload.NewPostgresRepository(db.Pool)
 	workloadSvc := workload.NewService(workloadRepo, cipher, auditSvc, logger)
 	ctrl := scheduler.NewController(workloadRepo, workloadSvc, dockerClient, cfg.Docker.Network, cfg.Docker.ReconcileInterval, logger)
@@ -94,7 +97,7 @@ func New(ctx context.Context) (*application.App, *http.Server, error) {
 		IdleTTL:    cfg.RateLimit.IdleTTL,
 	})
 
-	app := application.New(cfg, logger, db, authSvc, auditSvc, dockerClient, workloadSvc, ctrl, unauthLimiter, authLimiter)
+	app := application.New(cfg, logger, db, authSvc, auditSvc, dockerClient, telemetryCollector, workloadSvc, ctrl, unauthLimiter, authLimiter)
 	handler := router.New(app)
 
 	srv := &http.Server{

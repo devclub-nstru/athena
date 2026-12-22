@@ -31,20 +31,44 @@ type ContainerSpec struct {
 	Aliases      []string // Docker network DNS aliases
 }
 
-// ContainerInfo represents runtime state observed for a managed container.
+// ContainerInfo represents runtime state observed for a container.
 type ContainerInfo struct {
 	ID           string
 	Name         string
 	Image        string
+	Managed      bool
 	WorkloadID   string
+	WorkloadName string
 	ReplicaIndex int
 	State        string // created | running | exited | paused | dead | ...
 	HealthStatus string // healthy | unhealthy | starting | none
 	HostPorts    []int
 }
 
-// Runtime abstracts container lifecycle management so local Docker can later
-// be extended with remote worker nodes without changing the scheduler.
+// ContainerStats holds live resource usage metrics for a running container.
+type ContainerStats struct {
+	CPUPercent       float64
+	MemoryUsageBytes uint64
+	MemoryLimitBytes uint64
+	NetRxBytes       uint64
+	NetTxBytes       uint64
+	BlockReadBytes   uint64
+	BlockWriteBytes  uint64
+}
+
+// DaemonInfo holds summary metadata about the Docker daemon.
+type DaemonInfo struct {
+	Version           string
+	OperatingSystem   string
+	Architecture      string
+	NCPUs             int
+	MemTotalBytes     uint64
+	ContainersTotal   int
+	ContainersRunning int
+}
+
+// Runtime abstracts container lifecycle and telemetry management so local Docker
+// can later be extended with remote worker nodes without changing callers.
 type Runtime interface {
 	Ping(ctx context.Context) error
 	IsHealthy() bool
@@ -55,4 +79,7 @@ type Runtime interface {
 	StopContainer(ctx context.Context, containerID string, timeoutSeconds int) error
 	RemoveContainer(ctx context.Context, containerID string, force bool) error
 	ListManagedContainers(ctx context.Context) ([]ContainerInfo, error)
+	ListAllContainers(ctx context.Context) ([]ContainerInfo, error)
+	InspectDaemonInfo(ctx context.Context) (*DaemonInfo, error)
+	GetContainerStats(ctx context.Context, containerID string) (*ContainerStats, error)
 }

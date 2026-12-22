@@ -10,6 +10,7 @@ import (
 	"github.com/devclub-nstru/athena/internal/ratelimit"
 	"github.com/devclub-nstru/athena/internal/runtime"
 	"github.com/devclub-nstru/athena/internal/scheduler"
+	"github.com/devclub-nstru/athena/internal/telemetry"
 	"github.com/devclub-nstru/athena/internal/workload"
 )
 
@@ -22,6 +23,7 @@ type App struct {
 	Auth          *auth.Service
 	Audit         *audit.Service
 	Runtime       runtime.Runtime
+	Telemetry     *telemetry.Collector
 	Workloads     *workload.Service
 	Scheduler     *scheduler.Controller
 	UnauthLimiter *ratelimit.Limiter
@@ -36,6 +38,7 @@ func New(
 	authSvc *auth.Service,
 	auditSvc *audit.Service,
 	rt runtime.Runtime,
+	tel *telemetry.Collector,
 	workloadSvc *workload.Service,
 	ctrl *scheduler.Controller,
 	unauthLimiter *ratelimit.Limiter,
@@ -48,6 +51,7 @@ func New(
 		Auth:          authSvc,
 		Audit:         auditSvc,
 		Runtime:       rt,
+		Telemetry:     tel,
 		Workloads:     workloadSvc,
 		Scheduler:     ctrl,
 		UnauthLimiter: unauthLimiter,

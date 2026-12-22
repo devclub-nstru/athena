@@ -333,8 +333,16 @@ func (d *DockerClient) ListManagedContainers(ctx context.Context) ([]ContainerIn
 	filterJSON, _ := json.Marshal(map[string][]string{
 		"label": {LabelManaged + "=true"},
 	})
-	path := "/containers/json?all=true&filters=" + url.QueryEscape(string(filterJSON))
+	return d.listContainers(ctx, "/containers/json?all=true&filters="+url.QueryEscape(string(filterJSON)))
+}
 
+// ListAllContainers returns every container visible on the Docker daemon,
+// marking Athena-managed ones via the athena.managed label.
+func (d *DockerClient) ListAllContainers(ctx context.Context) ([]ContainerInfo, error) {
+	return d.listContainers(ctx, "/containers/json?all=true")
+}
+
+func (d *DockerClient) listContainers(ctx context.Context, path string) ([]ContainerInfo, error) {
 	var raw []struct {
 		ID     string            `json:"Id"`
 		Names  []string          `json:"Names"`
@@ -377,7 +385,9 @@ func (d *DockerClient) ListManagedContainers(ctx context.Context) ([]ContainerIn
 			ID:           c.ID,
 			Name:         name,
 			Image:        c.Image,
+			Managed:      c.Labels[LabelManaged] == "true",
 			WorkloadID:   c.Labels[LabelWorkloadID],
+			WorkloadName: c.Labels[LabelWorkloadName],
 			ReplicaIndex: idx,
 			State:        strings.ToLower(c.State),
 			HealthStatus: health,
@@ -385,6 +395,116 @@ func (d *DockerClient) ListManagedContainers(ctx context.Context) ([]ContainerIn
 		})
 	}
 	return out, nil
+}
+
+// InspectDaemonInfo queries GET /info for Docker daemon metadata and capacity.
+func (d *DockerClient) InspectDaemonInfo(ctx context.Context) (*DaemonInfo, error) {
+	var raw struct {
+		ServerVersion     string `json:"ServerVersion"`
+		OperatingSystem   string `json:"OperatingSystem"`
+		Architecture      string `json:"Architecture"`
+		NCPU              int    `json:"NCPU"`
+		MemTotal          uint64 `json:"MemTotal"`
+		Containers        int    `json:"Containers"`
+		ContainersRunning int    `json:"ContainersRunning"`
+	}
+	if err := d.doJSON(ctx, http.MethodGet, "/info", nil, &raw, http.StatusOK); err != nil {
+		return nil, err
+	}
+	return &DaemonInfo{
+		Version:           raw.ServerVersion,
+		OperatingSystem:   raw.OperatingSystem,
+		Architecture:      raw.Architecture,
+		NCPUs:             raw.NCPU,
+		MemTotalBytes:     raw.MemTotal,
+		ContainersTotal:   raw.Containers,
+		ContainersRunning: raw.ContainersRunning,
+	}, nil
+}
+
+// GetContainerStats queries GET /containers/{id}/stats?stream=false and
+// computes CPU %, working-set memory, network I/O, and block I/O totals.
+func (d *DockerClient) GetContainerStats(ctx context.Context, containerID string) (*ContainerStats, error) {
+	var raw struct {
+		CPUStats struct {
+			CPUUsage struct {
+				TotalUsage  uint64   `json:"total_usage"`
+				PercpuUsage []uint64 `json:"percpu_usage"`
+			} `json:"cpu_usage"`
+			SystemCPUUsage uint64 `json:"system_cpu_usage"`
+			OnlineCPUs     uint32 `json:"online_cpus"`
+		} `json:"cpu_stats"`
+		PreCPUStats struct {
+			CPUUsage struct {
+				TotalUsage uint64 `json:"total_usage"`
+			} `json:"cpu_usage"`
+			SystemCPUUsage uint64 `json:"system_cpu_usage"`
+		} `json:"precpu_stats"`
+		MemoryStats struct {
+			Usage uint64            `json:"usage"`
+			Limit uint64            `json:"limit"`
+			Stats map[string]uint64 `json:"stats"`
+		} `json:"memory_stats"`
+		Networks map[string]struct {
+			RxBytes uint64 `json:"rx_bytes"`
+			TxBytes uint64 `json:"tx_bytes"`
+		} `json:"networks"`
+		BlkioStats struct {
+			IoServiceBytesRecursive []struct {
+				Op    string `json:"op"`
+				Value uint64 `json:"value"`
+			} `json:"io_service_bytes_recursive"`
+		} `json:"blkio_stats"`
+	}
+
+	path := fmt.Sprintf("/containers/%s/stats?stream=false", containerID)
+	if err := d.doJSON(ctx, http.MethodGet, path, nil, &raw, http.StatusOK); err != nil {
+		return nil, err
+	}
+
+	cpuPct := 0.0
+	cpuDelta := float64(raw.CPUStats.CPUUsage.TotalUsage) - float64(raw.PreCPUStats.CPUUsage.TotalUsage)
+	sysDelta := float64(raw.CPUStats.SystemCPUUsage) - float64(raw.PreCPUStats.SystemCPUUsage)
+	onlineCPUs := float64(raw.CPUStats.OnlineCPUs)
+	if onlineCPUs == 0 {
+		onlineCPUs = float64(len(raw.CPUStats.CPUUsage.PercpuUsage))
+	}
+	if cpuDelta > 0 && sysDelta > 0 && onlineCPUs > 0 {
+		cpuPct = (cpuDelta / sysDelta) * onlineCPUs * 100.0
+	}
+
+	memUsage := raw.MemoryStats.Usage
+	if inactive, ok := raw.MemoryStats.Stats["inactive_file"]; ok && memUsage > inactive {
+		memUsage -= inactive
+	} else if cache, ok := raw.MemoryStats.Stats["cache"]; ok && memUsage > cache {
+		memUsage -= cache
+	}
+
+	var netRx, netTx uint64
+	for _, n := range raw.Networks {
+		netRx += n.RxBytes
+		netTx += n.TxBytes
+	}
+
+	var blkRead, blkWrite uint64
+	for _, entry := range raw.BlkioStats.IoServiceBytesRecursive {
+		switch strings.ToLower(entry.Op) {
+		case "read":
+			blkRead += entry.Value
+		case "write":
+			blkWrite += entry.Value
+		}
+	}
+
+	return &ContainerStats{
+		CPUPercent:       cpuPct,
+		MemoryUsageBytes: memUsage,
+		MemoryLimitBytes: raw.MemoryStats.Limit,
+		NetRxBytes:       netRx,
+		NetTxBytes:       netTx,
+		BlockReadBytes:   blkRead,
+		BlockWriteBytes:  blkWrite,
+	}, nil
 }
 
 func (d *DockerClient) doJSON(ctx context.Context, method, path string, in, out any, okCodes ...int) error {

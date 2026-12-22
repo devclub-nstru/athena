@@ -36,6 +36,9 @@ func run() error {
 	if app.Runtime != nil {
 		app.Runtime.StartMonitor(ctx)
 	}
+	if app.Telemetry != nil {
+		app.Telemetry.Start(ctx)
+	}
 	if app.Scheduler != nil {
 		app.Scheduler.Start(ctx)
 	}
