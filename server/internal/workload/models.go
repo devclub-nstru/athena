@@ -42,21 +42,29 @@ type Project struct {
 	UpdatedAt   time.Time `json:"updated_at"`
 }
 
+// VolumeMount defines a named persistent Docker volume mounted into a container.
+type VolumeMount struct {
+	Name          string `json:"name"`
+	ContainerPath string `json:"container_path"`
+}
+
 // Workload represents a service or infrastructure component managed by Athena.
 // Shared infra workloads have ProjectID == nil and can be attached to multiple projects.
 type Workload struct {
-	ID              string    `json:"id"`
-	ProjectID       *string   `json:"project_id,omitempty"`
-	Kind            Kind      `json:"kind"`
-	Name            string    `json:"name"`
-	Slug            string    `json:"slug"`
-	Image           string    `json:"image"`
-	DesiredReplicas int       `json:"desired_replicas"`
-	Status          Status    `json:"status"`
-	LastError       string    `json:"last_error,omitempty"`
-	CreatedBy       *string   `json:"created_by,omitempty"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	ID              string        `json:"id"`
+	ProjectID       *string       `json:"project_id,omitempty"`
+	SpecID          *string       `json:"spec_id,omitempty"`
+	Kind            Kind          `json:"kind"`
+	Name            string        `json:"name"`
+	Slug            string        `json:"slug"`
+	Image           string        `json:"image"`
+	DesiredReplicas int           `json:"desired_replicas"`
+	Status          Status        `json:"status"`
+	LastError       string        `json:"last_error,omitempty"`
+	Volumes         []VolumeMount `json:"volumes"`
+	CreatedBy       *string       `json:"created_by,omitempty"`
+	CreatedAt       time.Time     `json:"created_at"`
+	UpdatedAt       time.Time     `json:"updated_at"`
 }
 
 // Port defines a port exposed by a workload container.

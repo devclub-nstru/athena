@@ -1,6 +1,9 @@
 package runtime
 
-import "context"
+import (
+	"context"
+	"io"
+)
 
 // Labels attached to every container managed by Athena.
 const (
@@ -18,6 +21,12 @@ type PortBinding struct {
 	BindHost      bool
 }
 
+// VolumeMount describes a named Docker volume bound into a container path.
+type VolumeMount struct {
+	VolumeName    string
+	ContainerPath string
+}
+
 // ContainerSpec describes a single replica container to create and start.
 type ContainerSpec struct {
 	Name         string
@@ -28,6 +37,7 @@ type ContainerSpec struct {
 	Network      string
 	Env          []string // KEY=VALUE entries
 	Ports        []PortBinding
+	Volumes      []VolumeMount
 	Aliases      []string // Docker network DNS aliases
 }
 
@@ -78,8 +88,12 @@ type Runtime interface {
 	CreateAndStartContainer(ctx context.Context, spec ContainerSpec) (string, error)
 	StopContainer(ctx context.Context, containerID string, timeoutSeconds int) error
 	RemoveContainer(ctx context.Context, containerID string, force bool) error
+	RemoveVolume(ctx context.Context, name string, force bool) error
+	ExecInContainer(ctx context.Context, containerID string, cmd []string) (string, error)
 	ListManagedContainers(ctx context.Context) ([]ContainerInfo, error)
 	ListAllContainers(ctx context.Context) ([]ContainerInfo, error)
 	InspectDaemonInfo(ctx context.Context) (*DaemonInfo, error)
 	GetContainerStats(ctx context.Context, containerID string) (*ContainerStats, error)
+	GetContainerLogs(ctx context.Context, containerID string, tail int) (string, error)
+	StreamContainerLogs(ctx context.Context, containerID string, tail int) (io.ReadCloser, error)
 }

@@ -81,6 +81,7 @@ func New(ctx context.Context) (*application.App, *http.Server, error) {
 
 	workloadRepo := workload.NewPostgresRepository(db.Pool)
 	workloadSvc := workload.NewService(workloadRepo, cipher, auditSvc, logger)
+	workloadSvc.SetRuntime(dockerClient)
 	ctrl := scheduler.NewController(workloadRepo, workloadSvc, dockerClient, cfg.Docker.Network, cfg.Docker.ReconcileInterval, logger)
 	workloadSvc.SetTrigger(ctrl.Trigger)
 

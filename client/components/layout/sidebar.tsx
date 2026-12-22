@@ -14,8 +14,18 @@ interface SidebarProps {
 }
 
 const navItems = [
-  { href: "/", label: "Overview" },
-  { href: "/audit", label: "Audit logs" },
+  { href: "/", label: "Overview", match: (p: string) => p === "/" },
+  {
+    href: "/projects",
+    label: "Projects",
+    match: (p: string) =>
+      p.startsWith("/projects") || p.startsWith("/workloads"),
+  },
+  {
+    href: "/audit",
+    label: "Audit logs",
+    match: (p: string) => p.startsWith("/audit"),
+  },
 ];
 
 export function Sidebar({ user, onLogout, loggingOut = false }: SidebarProps) {
@@ -53,7 +63,7 @@ export function Sidebar({ user, onLogout, loggingOut = false }: SidebarProps) {
 
         <nav className="flex-1 space-y-0.5 px-2 py-3 text-xs">
           {navItems.map((item) => {
-            const active = pathname === item.href;
+            const active = item.match(pathname);
             return (
               <Link
                 key={item.href}

@@ -19,11 +19,18 @@ type AttachInfraRequest struct {
 	Detach     bool   `json:"detach,omitempty"`
 }
 
-// ProjectDetailResponse returns a project along with its services and shared infra.
+// DependencyEdge represents a directed depends_on link between two workloads.
+type DependencyEdge struct {
+	WorkloadID  string `json:"workload_id"`
+	DependsOnID string `json:"depends_on_id"`
+}
+
+// ProjectDetailResponse returns a project along with its services, shared infra, and dependency edges.
 type ProjectDetailResponse struct {
-	Project     Project    `json:"project"`
-	Workloads   []Workload `json:"workloads"`
-	SharedInfra []Workload `json:"shared_infra"`
+	Project     Project          `json:"project"`
+	Workloads   []Workload       `json:"workloads"`
+	SharedInfra []Workload       `json:"shared_infra"`
+	Edges       []DependencyEdge `json:"edges"`
 }
 
 // ProjectListResponse wraps a list of projects.
@@ -48,22 +55,70 @@ type EnvVarInput struct {
 // CreateWorkloadRequest defines a new service or infra workload.
 type CreateWorkloadRequest struct {
 	ProjectID       *string       `json:"project_id,omitempty"`
+	SpecID          *string       `json:"spec_id,omitempty"`
 	Kind            Kind          `json:"kind"`
 	Name            string        `json:"name"`
 	Slug            string        `json:"slug,omitempty"`
 	Image           string        `json:"image"`
 	DesiredReplicas int           `json:"desired_replicas"`
 	Ports           []PortInput   `json:"ports,omitempty"`
+	Volumes         []VolumeMount `json:"volumes,omitempty"`
 	Env             []EnvVarInput `json:"env,omitempty"`
 	DependsOn       []string      `json:"depends_on,omitempty"`
 }
 
+// LogsResponse is returned by GET /api/workloads/{id}/logs.
+type LogsResponse struct {
+	WorkloadID   string `json:"workload_id"`
+	ReplicaIndex int    `json:"replica_index"`
+	ContainerID  string `json:"container_id"`
+	Logs         string `json:"logs"`
+}
+
+// CreateDatabaseRequest creates a new database inside a Postgres workload.
+type CreateDatabaseRequest struct {
+	Name string `json:"name"`
+}
+
+// DatabasesResponse lists databases inside a Postgres workload.
+type DatabasesResponse struct {
+	Databases []string `json:"databases"`
+}
+
+// PostgresRole describes a role/user inside a running Postgres instance.
+type PostgresRole struct {
+	Name      string `json:"name"`
+	Superuser bool   `json:"superuser"`
+	CanLogin  bool   `json:"can_login"`
+	CreateDB  bool   `json:"create_db"`
+}
+
+// PostgresRolesResponse lists roles inside a Postgres workload.
+type PostgresRolesResponse struct {
+	Roles []PostgresRole `json:"roles"`
+}
+
+// CreatePostgresRoleRequest creates a new role/user inside a Postgres workload.
+type CreatePostgresRoleRequest struct {
+	Name     string `json:"name"`
+	Password string `json:"password"`
+	CanLogin bool   `json:"can_login"`
+	CreateDB bool   `json:"create_db"`
+	GrantDB  string `json:"grant_db,omitempty"`
+}
+
+// UpdatePostgresRolePasswordRequest changes a Postgres role's password.
+type UpdatePostgresRolePasswordRequest struct {
+	Password string `json:"password"`
+}
+
 // UpdateWorkloadRequest updates mutable workload properties.
 type UpdateWorkloadRequest struct {
-	Name            *string     `json:"name,omitempty"`
-	Image           *string     `json:"image,omitempty"`
-	DesiredReplicas *int        `json:"desired_replicas,omitempty"`
-	Ports           []PortInput `json:"ports,omitempty"`
+	Name            *string       `json:"name,omitempty"`
+	Image           *string       `json:"image,omitempty"`
+	DesiredReplicas *int          `json:"desired_replicas,omitempty"`
+	Ports           []PortInput   `json:"ports,omitempty"`
+	Volumes         []VolumeMount `json:"volumes,omitempty"`
 }
 
 // ScaleWorkloadRequest updates a workload's desired replica count.

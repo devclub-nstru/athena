@@ -3,6 +3,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -274,6 +275,13 @@ func (d *DockerClient) CreateAndStartContainer(ctx context.Context, spec Contain
 		LabelReplicaIndex: strconv.Itoa(spec.ReplicaIndex),
 	}
 
+	binds := make([]string, 0, len(spec.Volumes))
+	for _, v := range spec.Volumes {
+		if v.VolumeName != "" && v.ContainerPath != "" {
+			binds = append(binds, v.VolumeName+":"+v.ContainerPath)
+		}
+	}
+
 	body := map[string]any{
 		"Image":        spec.Image,
 		"Env":          spec.Env,
@@ -281,6 +289,7 @@ func (d *DockerClient) CreateAndStartContainer(ctx context.Context, spec Contain
 		"ExposedPorts": exposedPorts,
 		"HostConfig": map[string]any{
 			"PortBindings": portBindings,
+			"Binds":        binds,
 			"RestartPolicy": map[string]any{
 				"Name": "unless-stopped",
 			},
@@ -327,6 +336,60 @@ func (d *DockerClient) StopContainer(ctx context.Context, containerID string, ti
 func (d *DockerClient) RemoveContainer(ctx context.Context, containerID string, force bool) error {
 	path := fmt.Sprintf("/containers/%s?force=%t&v=false", containerID, force)
 	return d.doJSON(ctx, http.MethodDelete, path, nil, nil, http.StatusNoContent, http.StatusNotFound)
+}
+
+// RemoveVolume deletes a named Docker volume. Returns nil if it does not exist.
+func (d *DockerClient) RemoveVolume(ctx context.Context, name string, force bool) error {
+	path := fmt.Sprintf("/volumes/%s?force=%t", url.PathEscape(name), force)
+	return d.doJSON(ctx, http.MethodDelete, path, nil, nil, http.StatusNoContent, http.StatusNotFound)
+}
+
+// ExecInContainer runs a command inside a running container and returns its
+// combined stdout/stderr output.
+func (d *DockerClient) ExecInContainer(ctx context.Context, containerID string, cmd []string) (string, error) {
+	var created struct {
+		ID string `json:"Id"`
+	}
+	createPayload := map[string]any{
+		"AttachStdout": true,
+		"AttachStderr": true,
+		"Cmd":          cmd,
+	}
+	if err := d.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(containerID)+"/exec", createPayload, &created, http.StatusCreated); err != nil {
+		return "", err
+	}
+
+	startBody, err := json.Marshal(map[string]any{"Detach": false, "Tty": false})
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.baseURL+"/exec/"+url.PathEscape(created.ID)+"/start", bytes.NewReader(startBody))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return "", err
+	}
+	output := demuxDockerLogs(raw)
+	if resp.StatusCode >= 400 {
+		return output, fmt.Errorf("exec start failed with %d: %s", resp.StatusCode, strings.TrimSpace(output))
+	}
+
+	var inspect struct {
+		ExitCode int `json:"ExitCode"`
+	}
+	if err := d.doJSON(ctx, http.MethodGet, "/exec/"+url.PathEscape(created.ID)+"/json", nil, &inspect, http.StatusOK); err == nil && inspect.ExitCode != 0 {
+		return output, fmt.Errorf("command exited with code %d: %s", inspect.ExitCode, strings.TrimSpace(output))
+	}
+	return output, nil
 }
 
 func (d *DockerClient) ListManagedContainers(ctx context.Context) ([]ContainerInfo, error) {
@@ -505,6 +568,139 @@ func (d *DockerClient) GetContainerStats(ctx context.Context, containerID string
 		BlockReadBytes:   blkRead,
 		BlockWriteBytes:  blkWrite,
 	}, nil
+}
+
+// GetContainerLogs fetches the last `tail` lines of stdout/stderr from a container,
+// demultiplexing Docker's 8-byte binary frame headers when present.
+func (d *DockerClient) GetContainerLogs(ctx context.Context, containerID string, tail int) (string, error) {
+	if tail <= 0 || tail > 2000 {
+		tail = 200
+	}
+	path := fmt.Sprintf("/containers/%s/logs?stdout=true&stderr=true&tail=%d&timestamps=true",
+		url.PathEscape(containerID), tail)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.baseURL+path, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("docker logs returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return demuxDockerLogs(raw), nil
+}
+
+// StreamContainerLogs opens a follow=true stdout/stderr stream from Docker.
+// If tail == 0, only new log lines emitted after connecting are streamed.
+// Callers must close the returned ReadCloser.
+func (d *DockerClient) StreamContainerLogs(ctx context.Context, containerID string, tail int) (io.ReadCloser, error) {
+	if tail < 0 || tail > 2000 {
+		tail = 200
+	}
+	path := fmt.Sprintf("/containers/%s/logs?stdout=true&stderr=true&follow=true&tail=%d&timestamps=true",
+		url.PathEscape(containerID), tail)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.baseURL+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	streamClient := &http.Client{
+		Transport: d.httpClient.Transport,
+	}
+	resp, err := streamClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("docker log stream returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return newDockerLogReader(resp.Body), nil
+}
+
+// dockerLogReader demultiplexes Docker's 8-byte framed log stream on the fly.
+type dockerLogReader struct {
+	src     io.ReadCloser
+	pending bytes.Buffer
+	header  [8]byte
+	rawMode bool
+	started bool
+}
+
+func newDockerLogReader(src io.ReadCloser) io.ReadCloser {
+	return &dockerLogReader{src: src}
+}
+
+func (r *dockerLogReader) Read(p []byte) (int, error) {
+	if r.pending.Len() > 0 {
+		return r.pending.Read(p)
+	}
+	if r.rawMode {
+		return r.src.Read(p)
+	}
+	if _, err := io.ReadFull(r.src, r.header[:]); err != nil {
+		return 0, err
+	}
+	streamType := r.header[0]
+	if !r.started && ((streamType != 0 && streamType != 1 && streamType != 2) || r.header[1] != 0 || r.header[2] != 0 || r.header[3] != 0) {
+		// TTY / raw stream: pass bytes through directly.
+		r.rawMode = true
+		r.pending.Write(r.header[:])
+		return r.pending.Read(p)
+	}
+	r.started = true
+	size := int(binary.BigEndian.Uint32(r.header[4:8]))
+	if size <= 0 {
+		return 0, nil
+	}
+	if _, err := io.CopyN(&r.pending, r.src, int64(size)); err != nil && !errors.Is(err, io.EOF) {
+		return 0, err
+	}
+	return r.pending.Read(p)
+}
+
+func (r *dockerLogReader) Close() error {
+	return r.src.Close()
+}
+
+// demuxDockerLogs strips Docker Engine multiplexed stream headers ([type,0,0,0,size_be32]).
+func demuxDockerLogs(raw []byte) string {
+	if len(raw) < 8 {
+		return string(raw)
+	}
+	// Heuristic: multiplexed frames start with stream type 0, 1, or 2 and three zero bytes.
+	if (raw[0] != 0 && raw[0] != 1 && raw[0] != 2) || raw[1] != 0 || raw[2] != 0 || raw[3] != 0 {
+		return string(raw)
+	}
+	var out bytes.Buffer
+	pos := 0
+	for pos+8 <= len(raw) {
+		streamType := raw[pos]
+		if (streamType != 0 && streamType != 1 && streamType != 2) ||
+			raw[pos+1] != 0 || raw[pos+2] != 0 || raw[pos+3] != 0 {
+			out.Write(raw[pos:])
+			break
+		}
+		size := int(binary.BigEndian.Uint32(raw[pos+4 : pos+8]))
+		pos += 8
+		if size < 0 || pos+size > len(raw) {
+			out.Write(raw[pos:])
+			break
+		}
+		out.Write(raw[pos : pos+size])
+		pos += size
+	}
+	return out.String()
 }
 
 func (d *DockerClient) doJSON(ctx context.Context, method, path string, in, out any, okCodes ...int) error {

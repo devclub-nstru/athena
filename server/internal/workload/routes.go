@@ -32,6 +32,10 @@ func WorkloadRoutes(svc *Service) chi.Router {
 	r.Get("/", h.ListWorkloads)
 	r.Get("/{id}", h.GetWorkload)
 	r.Get("/{id}/instances", h.ListInstances)
+	r.Get("/{id}/logs", h.GetLogs)
+	r.Get("/{id}/logs/stream", h.StreamLogs)
+	r.Get("/{id}/databases", h.ListDatabases)
+	r.Get("/{id}/pg-roles", h.ListRoles)
 	r.Get("/{id}/graph", h.GetGraph)
 
 	r.Group(func(dev chi.Router) {
@@ -40,6 +44,12 @@ func WorkloadRoutes(svc *Service) chi.Router {
 		dev.Patch("/{id}", h.UpdateWorkload)
 		dev.Delete("/{id}", h.DeleteWorkload)
 		dev.Post("/{id}/scale", h.ScaleWorkload)
+		dev.Post("/{id}/recreate", h.RecreateWorkload)
+		dev.Post("/{id}/databases", h.CreateDatabase)
+		dev.Delete("/{id}/databases/{db}", h.DropDatabase)
+		dev.Post("/{id}/pg-roles", h.CreateRole)
+		dev.Patch("/{id}/pg-roles/{role}/password", h.UpdateRolePassword)
+		dev.Delete("/{id}/pg-roles/{role}", h.DropRole)
 		dev.Put("/{id}/env", h.SetEnv)
 		dev.Delete("/{id}/env/{key}", h.DeleteEnv)
 		dev.Post("/{id}/env/{key}/reveal", h.RevealEnv)

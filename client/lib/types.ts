@@ -218,3 +218,206 @@ export interface TelemetryOverviewResponse {
   docker: DockerSummary;
   history: HistoryPoint[];
 }
+
+export type WorkloadKind = "service" | "infra";
+export type WorkloadStatus =
+  | "pending"
+  | "pulling"
+  | "waiting_deps"
+  | "running"
+  | "degraded"
+  | "stopped"
+  | "failed";
+
+export interface Project {
+  id: string;
+  name: string;
+  slug: string;
+  description: string;
+  created_by?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectListResponse {
+  projects: Project[];
+}
+
+export interface WorkloadVolumeMount {
+  name: string;
+  container_path: string;
+}
+
+export interface Workload {
+  id: string;
+  project_id?: string;
+  spec_id?: string;
+  kind: WorkloadKind;
+  name: string;
+  slug: string;
+  image: string;
+  desired_replicas: number;
+  status: WorkloadStatus;
+  last_error?: string;
+  volumes?: WorkloadVolumeMount[];
+  created_by?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DependencyEdge {
+  workload_id: string;
+  depends_on_id: string;
+}
+
+export interface ProjectDetailResponse {
+  project: Project;
+  workloads: Workload[];
+  shared_infra: Workload[];
+  edges: DependencyEdge[];
+}
+
+export interface WorkloadPort {
+  id?: string;
+  workload_id?: string;
+  container_port: number;
+  host_port?: number | null;
+  protocol: string;
+}
+
+export interface EnvVarView {
+  key: string;
+  value: string;
+  is_secret: boolean;
+  updated_at: string;
+}
+
+export interface EnvVarInput {
+  key: string;
+  value: string;
+  is_secret: boolean;
+}
+
+export interface WorkloadInstance {
+  id: string;
+  workload_id: string;
+  replica_index: number;
+  container_id: string;
+  container_name: string;
+  node_name: string;
+  state: string;
+  health_status: string;
+  host_ports: number[];
+  last_checked_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkloadDetailResponse {
+  workload: Workload;
+  ports: WorkloadPort[];
+  env: EnvVarView[];
+  depends_on: string[];
+  dependents: string[];
+  instances: WorkloadInstance[];
+}
+
+export interface WorkloadListResponse {
+  workloads: Workload[];
+}
+
+export interface CreateProjectRequest {
+  name: string;
+  slug?: string;
+  description?: string;
+}
+
+export interface CreateWorkloadRequest {
+  project_id?: string;
+  spec_id?: string;
+  kind: WorkloadKind;
+  name: string;
+  slug?: string;
+  image: string;
+  desired_replicas: number;
+  ports?: { container_port: number; host_port?: number | null; protocol?: string }[];
+  volumes?: WorkloadVolumeMount[];
+  env?: EnvVarInput[];
+  depends_on?: string[];
+}
+
+export interface WorkloadLogsResponse {
+  workload_id: string;
+  replica_index: number;
+  container_id: string;
+  logs: string;
+}
+
+export interface RevealEnvResponse {
+  key: string;
+  value: string;
+}
+
+export interface DockerHubImageResult {
+  name: string;
+  description: string;
+  pull_count: number;
+  star_count: number;
+  is_official: boolean;
+  is_verified: boolean;
+}
+
+export interface DockerHubSearchResponse {
+  results: DockerHubImageResult[];
+}
+
+export interface DockerHubTag {
+  name: string;
+  full_size: number;
+  last_updated: string;
+}
+
+export interface DockerHubTagsResponse {
+  image: string;
+  tags: DockerHubTag[];
+}
+
+export interface InfraPortSpec {
+  container_port: number;
+  host_port?: number | null;
+  protocol: string;
+  label: string;
+}
+
+export interface InfraEnvFieldSpec {
+  key: string;
+  label: string;
+  description?: string;
+  default_value?: string;
+  placeholder?: string;
+  required: boolean;
+  is_secret: boolean;
+}
+
+export interface InfraVolumeSpec {
+  name: string;
+  container_path: string;
+  label: string;
+}
+
+export interface InfraSpec {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  image: string;
+  supports_replicas: boolean;
+  default_replicas: number;
+  ports: InfraPortSpec[];
+  volumes: InfraVolumeSpec[];
+  env_fields: InfraEnvFieldSpec[];
+}
+
+export interface InfraSpecsResponse {
+  specs: InfraSpec[];
+}

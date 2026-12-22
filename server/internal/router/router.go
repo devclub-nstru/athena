@@ -2,11 +2,14 @@ package router
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/devclub-nstru/athena/internal/application"
 	"github.com/devclub-nstru/athena/internal/audit"
 	"github.com/devclub-nstru/athena/internal/auth"
+	"github.com/devclub-nstru/athena/internal/dockerhub"
 	"github.com/devclub-nstru/athena/internal/health"
+	"github.com/devclub-nstru/athena/internal/infraspec"
 	appmiddleware "github.com/devclub-nstru/athena/internal/middleware"
 	"github.com/devclub-nstru/athena/internal/ratelimit"
 	"github.com/devclub-nstru/athena/internal/telemetry"
@@ -23,7 +26,19 @@ func New(app *application.App) *chi.Mux {
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
-	r.Use(middleware.Timeout(app.Config.HTTP.RequestTimeout))
+
+	// Skip the global request timeout on SSE log streams so they stay open indefinitely.
+	timeoutMW := middleware.Timeout(app.Config.HTTP.RequestTimeout)
+	r.Use(func(next http.Handler) http.Handler {
+		timed := timeoutMW(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if strings.HasSuffix(req.URL.Path, "/logs/stream") {
+				next.ServeHTTP(w, req)
+				return
+			}
+			timed.ServeHTTP(w, req)
+		})
+	})
 
 	// Always expose /health so the frontend and probes can inspect DB, Docker, and auth state.
 	r.With(ratelimit.Unauthenticated(app.UnauthLimiter)).Get("/health", health.Handler(app))
@@ -46,6 +61,12 @@ func New(app *application.App) *chi.Mux {
 				}
 
 				if app.Workloads != nil {
+					hubClient := dockerhub.NewClient()
+					authed.With(auth.RequireRole(auth.RoleDeveloper, auth.RoleAdmin)).
+						Get("/api/dockerhub/search", hubClient.SearchHandler)
+					authed.With(auth.RequireRole(auth.RoleDeveloper, auth.RoleAdmin)).
+						Get("/api/dockerhub/tags", hubClient.TagsHandler)
+					authed.Get("/api/infra/specs", infraspec.ListHandler)
 					authed.Mount("/api/projects", workload.ProjectRoutes(app.Workloads))
 					authed.Mount("/api/workloads", workload.WorkloadRoutes(app.Workloads))
 				}

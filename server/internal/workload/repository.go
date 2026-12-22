@@ -35,6 +35,7 @@ type Repository interface {
 	FindWorkloadByID(ctx context.Context, id string) (*Workload, error)
 	ListWorkloads(ctx context.Context, projectID string, kind Kind) ([]Workload, error)
 	UpdateWorkload(ctx context.Context, id string, name, image *string, desiredReplicas *int) (*Workload, error)
+	UpdateWorkloadVolumes(ctx context.Context, id string, volumes []VolumeMount) error
 	UpdateWorkloadStatus(ctx context.Context, id string, status Status, lastError string) error
 	DeleteWorkload(ctx context.Context, id string) error
 
@@ -149,7 +150,7 @@ func (r *PostgresRepository) DetachSharedInfra(ctx context.Context, projectID, w
 
 func (r *PostgresRepository) ListProjectSharedInfra(ctx context.Context, projectID string) ([]Workload, error) {
 	const q = `
-		SELECT w.id, w.project_id, w.kind, w.name, w.slug, w.image, w.desired_replicas, w.status, w.last_error, w.created_by, w.created_at, w.updated_at
+		SELECT w.id, w.project_id, w.spec_id, w.kind, w.name, w.slug, w.image, w.desired_replicas, w.status, w.last_error, w.volumes, w.created_by, w.created_at, w.updated_at
 		FROM workloads w
 		INNER JOIN project_infra pi ON pi.workload_id = w.id
 		WHERE pi.project_id = $1
@@ -159,19 +160,23 @@ func (r *PostgresRepository) ListProjectSharedInfra(ctx context.Context, project
 }
 
 func (r *PostgresRepository) CreateWorkload(ctx context.Context, w *Workload) (*Workload, error) {
+	volsJSON, _ := json.Marshal(w.Volumes)
+	if w.Volumes == nil {
+		volsJSON = []byte("[]")
+	}
 	const q = `
-		INSERT INTO workloads (project_id, kind, name, slug, image, desired_replicas, status, created_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		RETURNING id, project_id, kind, name, slug, image, desired_replicas, status, last_error, created_by, created_at, updated_at
+		INSERT INTO workloads (project_id, spec_id, kind, name, slug, image, desired_replicas, status, volumes, created_by)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		RETURNING id, project_id, spec_id, kind, name, slug, image, desired_replicas, status, last_error, volumes, created_by, created_at, updated_at
 	`
 	return scanWorkload(r.pool.QueryRow(ctx, q,
-		w.ProjectID, string(w.Kind), w.Name, w.Slug, w.Image, w.DesiredReplicas, string(w.Status), w.CreatedBy,
+		w.ProjectID, w.SpecID, string(w.Kind), w.Name, w.Slug, w.Image, w.DesiredReplicas, string(w.Status), volsJSON, w.CreatedBy,
 	))
 }
 
 func (r *PostgresRepository) FindWorkloadByID(ctx context.Context, id string) (*Workload, error) {
 	const q = `
-		SELECT id, project_id, kind, name, slug, image, desired_replicas, status, last_error, created_by, created_at, updated_at
+		SELECT id, project_id, spec_id, kind, name, slug, image, desired_replicas, status, last_error, volumes, created_by, created_at, updated_at
 		FROM workloads WHERE id = $1
 	`
 	return scanWorkload(r.pool.QueryRow(ctx, q, id))
@@ -196,7 +201,7 @@ func (r *PostgresRepository) ListWorkloads(ctx context.Context, projectID string
 		where = "WHERE " + strings.Join(conds, " AND ")
 	}
 	q := fmt.Sprintf(`
-		SELECT id, project_id, kind, name, slug, image, desired_replicas, status, last_error, created_by, created_at, updated_at
+		SELECT id, project_id, spec_id, kind, name, slug, image, desired_replicas, status, last_error, volumes, created_by, created_at, updated_at
 		FROM workloads %s ORDER BY created_at ASC
 	`, where)
 	return r.queryWorkloads(ctx, q, args...)
@@ -209,9 +214,24 @@ func (r *PostgresRepository) UpdateWorkload(ctx context.Context, id string, name
 		    image = COALESCE($3, image),
 		    desired_replicas = COALESCE($4, desired_replicas)
 		WHERE id = $1
-		RETURNING id, project_id, kind, name, slug, image, desired_replicas, status, last_error, created_by, created_at, updated_at
+		RETURNING id, project_id, spec_id, kind, name, slug, image, desired_replicas, status, last_error, volumes, created_by, created_at, updated_at
 	`
 	return scanWorkload(r.pool.QueryRow(ctx, q, id, name, image, desiredReplicas))
+}
+
+func (r *PostgresRepository) UpdateWorkloadVolumes(ctx context.Context, id string, volumes []VolumeMount) error {
+	volsJSON, _ := json.Marshal(volumes)
+	if volumes == nil {
+		volsJSON = []byte("[]")
+	}
+	tag, err := r.pool.Exec(ctx, `UPDATE workloads SET volumes = $2 WHERE id = $1`, id, volsJSON)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (r *PostgresRepository) UpdateWorkloadStatus(ctx context.Context, id string, status Status, lastError string) error {
@@ -400,7 +420,7 @@ func (r *PostgresRepository) ListDependents(ctx context.Context, workloadID stri
 
 func (r *PostgresRepository) ListDependencyWorkloads(ctx context.Context, workloadID string) ([]Workload, error) {
 	const q = `
-		SELECT w.id, w.project_id, w.kind, w.name, w.slug, w.image, w.desired_replicas, w.status, w.last_error, w.created_by, w.created_at, w.updated_at
+		SELECT w.id, w.project_id, w.spec_id, w.kind, w.name, w.slug, w.image, w.desired_replicas, w.status, w.last_error, w.volumes, w.created_by, w.created_at, w.updated_at
 		FROM workloads w
 		INNER JOIN workload_dependencies d ON d.depends_on_id = w.id
 		WHERE d.workload_id = $1
@@ -411,7 +431,7 @@ func (r *PostgresRepository) ListDependencyWorkloads(ctx context.Context, worklo
 
 func (r *PostgresRepository) ListDependentWorkloads(ctx context.Context, workloadID string) ([]Workload, error) {
 	const q = `
-		SELECT w.id, w.project_id, w.kind, w.name, w.slug, w.image, w.desired_replicas, w.status, w.last_error, w.created_by, w.created_at, w.updated_at
+		SELECT w.id, w.project_id, w.spec_id, w.kind, w.name, w.slug, w.image, w.desired_replicas, w.status, w.last_error, w.volumes, w.created_by, w.created_at, w.updated_at
 		FROM workloads w
 		INNER JOIN workload_dependencies d ON d.workload_id = w.id
 		WHERE d.depends_on_id = $1
@@ -530,15 +550,20 @@ func scanProject(row pgx.Row) (*Project, error) {
 func scanWorkload(row pgx.Row) (*Workload, error) {
 	var w Workload
 	var kind, status string
+	var volsJSON []byte
 	err := row.Scan(
-		&w.ID, &w.ProjectID, &kind, &w.Name, &w.Slug, &w.Image,
-		&w.DesiredReplicas, &status, &w.LastError, &w.CreatedBy, &w.CreatedAt, &w.UpdatedAt,
+		&w.ID, &w.ProjectID, &w.SpecID, &kind, &w.Name, &w.Slug, &w.Image,
+		&w.DesiredReplicas, &status, &w.LastError, &volsJSON, &w.CreatedBy, &w.CreatedAt, &w.UpdatedAt,
 	)
 	if err != nil {
 		return nil, mapPgErr(err)
 	}
 	w.Kind = Kind(kind)
 	w.Status = Status(status)
+	_ = json.Unmarshal(volsJSON, &w.Volumes)
+	if w.Volumes == nil {
+		w.Volumes = []VolumeMount{}
+	}
 	return &w, nil
 }
 

@@ -196,6 +196,15 @@ func (c *Controller) reconcileWorkload(
 		ports, _ := c.repo.ListPorts(ctx, w.ID)
 		env, _ := c.svc.DecryptAllEnv(ctx, w.ID)
 		bindings := buildPortBindings(ports, w.DesiredReplicas == 1)
+		volMounts := make([]runtime.VolumeMount, 0, len(w.Volumes))
+		for _, v := range w.Volumes {
+			if v.Name != "" && v.ContainerPath != "" {
+				volMounts = append(volMounts, runtime.VolumeMount{
+					VolumeName:    fmt.Sprintf("athena-%s-%s", w.Slug, v.Name),
+					ContainerPath: v.ContainerPath,
+				})
+			}
+		}
 
 		for idx := 0; idx < w.DesiredReplicas; idx++ {
 			if _, ok := usedIndices[idx]; ok {
@@ -211,6 +220,7 @@ func (c *Controller) reconcileWorkload(
 				Network:      c.network,
 				Env:          env,
 				Ports:        bindings,
+				Volumes:      volMounts,
 				Aliases:      []string{w.Slug},
 			}
 			id, err := c.rt.CreateAndStartContainer(ctx, spec)

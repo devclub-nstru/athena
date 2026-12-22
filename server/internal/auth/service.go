@@ -27,6 +27,7 @@ type Service struct {
 	signer *KeySigner
 	kael   *KaelClient
 	audit  *audit.Service
+	cache  *sessionCache
 	logger *slog.Logger
 }
 
@@ -42,6 +43,7 @@ func NewService(cfg *config.Config, repo Repository, signer *KeySigner, logger *
 		repo:   repo,
 		signer: signer,
 		kael:   kael,
+		cache:  newSessionCache(),
 		logger: logger,
 	}
 }
@@ -239,6 +241,18 @@ func (s *Service) AuthenticateSession(ctx context.Context, rawToken, cookieDevic
 		return nil, apperror.Unauthorized("invalid_session", "invalid or expired session")
 	}
 
+	// Fast path: check in-memory session cache (explicitly invalidated on revoke/logout/role change).
+	if cached, ok := s.cache.get(claims.SessionID); ok {
+		if err := s.validateSessionBinding(ctx, &cached.Session, claims, cookieDeviceID); err != nil {
+			return nil, err
+		}
+		if !cached.User.IsActive {
+			return nil, apperror.Forbidden("user_disabled", "this user account has been disabled")
+		}
+		s.touchSessionAsync(cached.Session.ID)
+		return cached, nil
+	}
+
 	sess, err := s.repo.FindActiveSessionByID(ctx, claims.SessionID)
 	if errors.Is(err, ErrNotFound) {
 		return nil, apperror.Unauthorized("session_revoked", "session has expired or been revoked")
@@ -247,9 +261,33 @@ func (s *Service) AuthenticateSession(ctx context.Context, rawToken, cookieDevic
 		s.logger.Error("lookup active session failed", "error", err)
 		return nil, apperror.Internal("failed to load session")
 	}
+	if err := s.validateSessionBinding(ctx, sess, claims, cookieDeviceID); err != nil {
+		return nil, err
+	}
+
+	user, err := s.repo.FindUserByID(ctx, sess.UserID)
+	if errors.Is(err, ErrNotFound) {
+		return nil, apperror.Unauthorized("unauthenticated", "user not found")
+	}
+	if err != nil {
+		s.logger.Error("lookup session user failed", "error", err)
+		return nil, apperror.Internal("failed to load user")
+	}
+	if !user.IsActive {
+		return nil, apperror.Forbidden("user_disabled", "this user account has been disabled")
+	}
+
+	ac := AuthContext{User: *user, Session: *sess}
+	s.cache.set(sess.ID, ac)
+	s.touchSessionAsync(sess.ID)
+	return &ac, nil
+}
+
+func (s *Service) validateSessionBinding(ctx context.Context, sess *Session, claims *SessionClaims, cookieDeviceID string) error {
 	if sess.UserID != claims.UserID {
+		s.cache.delete(sess.ID)
 		_ = s.repo.RevokeSession(ctx, sess.ID)
-		return nil, apperror.Unauthorized("invalid_session", "session owner mismatch")
+		return apperror.Unauthorized("invalid_session", "session owner mismatch")
 	}
 
 	// Strict device binding: cookie, signed JWT claim, and DB column must all match.
@@ -266,6 +304,7 @@ func (s *Service) AuthenticateSession(ctx context.Context, rawToken, cookieDevic
 			"session_id", sess.ID,
 			"user_id", sess.UserID,
 		)
+		s.cache.delete(sess.ID)
 		_ = s.repo.RevokeSession(ctx, sess.ID)
 		s.recordAudit(ctx, audit.Event{
 			Action:     audit.ActionSessionDeviceMismatch,
@@ -277,23 +316,20 @@ func (s *Service) AuthenticateSession(ctx context.Context, rawToken, cookieDevic
 			DeviceID:   cookieDeviceID,
 			Reason:     "device_mismatch",
 		})
-		return nil, apperror.Unauthorized("device_mismatch", "device verification failed; session revoked")
+		return apperror.Unauthorized("device_mismatch", "device verification failed; session revoked")
 	}
+	return nil
+}
 
-	user, err := s.repo.FindUserByID(ctx, sess.UserID)
-	if errors.Is(err, ErrNotFound) {
-		return nil, apperror.Unauthorized("unauthenticated", "user not found")
+func (s *Service) touchSessionAsync(sessionID string) {
+	if !s.cache.shouldTouch(sessionID) {
+		return
 	}
-	if err != nil {
-		s.logger.Error("lookup session user failed", "error", err)
-		return nil, apperror.Internal("failed to load user")
-	}
-	if !user.IsActive {
-		return nil, apperror.Forbidden("user_disabled", "this user account has been disabled")
-	}
-
-	_ = s.repo.TouchSession(ctx, sess.ID)
-	return &AuthContext{User: *user, Session: *sess}, nil
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = s.repo.TouchSession(ctx, sessionID)
+	}()
 }
 
 // RefreshSession rotates a Kael session's single-use refresh token.
@@ -349,6 +385,7 @@ func (s *Service) Logout(ctx context.Context, rawSessionToken, idTokenHint strin
 		resp.LogoutURL = s.kael.LogoutURL(idTokenHint)
 	}
 
+	s.cache.delete(claims.SessionID)
 	if err := s.repo.RevokeSession(ctx, claims.SessionID); err != nil {
 		s.logger.Error("revoke session failed", "error", err)
 		return nil, apperror.Internal("failed to revoke session")
@@ -380,6 +417,7 @@ func (s *Service) HandleBackchannelLogout(ctx context.Context, logoutToken strin
 	}
 
 	if claims.SessionID != "" {
+		s.cache.deleteByKaelSID(claims.SessionID)
 		if err := s.repo.RevokeSessionsByKaelSID(ctx, claims.SessionID); err != nil {
 			s.logger.Error("revoke sessions by kael sid failed", "error", err)
 			return apperror.Internal("failed to revoke sessions")
@@ -681,6 +719,7 @@ func (s *Service) UpdateUserRole(ctx context.Context, targetUserID string, newRo
 		s.logger.Error("update user role failed", "error", err)
 		return nil, apperror.Internal("failed to update user role")
 	}
+	s.cache.deleteByUser(targetUserID)
 	s.recordAudit(ctx, audit.Event{
 		Action:     audit.ActionUserRoleChanged,
 		Outcome:    audit.OutcomeSuccess,
@@ -716,6 +755,7 @@ func (s *Service) UpdateUserStatus(ctx context.Context, targetUserID string, isA
 	}
 
 	if !isActive {
+		s.cache.deleteByUser(targetUserID)
 		if err := s.repo.RevokeSessionsByUserID(ctx, targetUserID); err != nil {
 			s.logger.Error("revoke disabled user sessions failed", "error", err)
 		}
@@ -783,6 +823,7 @@ func (s *Service) RevokeUserSession(ctx context.Context, sessionID, userID strin
 		s.logger.Error("revoke user session failed", "error", err)
 		return apperror.Internal("failed to revoke session")
 	}
+	s.cache.delete(sessionID)
 	s.recordAudit(ctx, audit.Event{
 		Action:     audit.ActionSessionRevoked,
 		Outcome:    audit.OutcomeSuccess,
@@ -801,6 +842,16 @@ func (s *Service) RevokeAllUserSessions(ctx context.Context, userID, keepSession
 	if err != nil {
 		s.logger.Error("revoke all user sessions failed", "error", err)
 		return 0, apperror.Internal("failed to revoke sessions")
+	}
+	if keepSessionID == "" {
+		s.cache.deleteByUser(userID)
+	} else {
+		if ac, ok := s.cache.get(keepSessionID); ok {
+			s.cache.deleteByUser(userID)
+			s.cache.set(keepSessionID, *ac)
+		} else {
+			s.cache.deleteByUser(userID)
+		}
 	}
 	s.recordAudit(ctx, audit.Event{
 		Action:     audit.ActionSessionsRevokedAll,

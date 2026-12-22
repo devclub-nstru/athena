@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"io"
 	"testing"
 
 	"github.com/devclub-nstru/athena/internal/crypto"
@@ -42,6 +43,10 @@ func (f *fakeRuntime) RemoveContainer(_ context.Context, id string, _ bool) erro
 	delete(f.containers, id)
 	return nil
 }
+func (f *fakeRuntime) RemoveVolume(_ context.Context, _ string, _ bool) error { return nil }
+func (f *fakeRuntime) ExecInContainer(_ context.Context, _ string, _ []string) (string, error) {
+	return "", nil
+}
 func (f *fakeRuntime) ListManagedContainers(_ context.Context) ([]runtime.ContainerInfo, error) {
 	out := make([]runtime.ContainerInfo, 0, len(f.containers))
 	for _, c := range f.containers {
@@ -57,6 +62,12 @@ func (f *fakeRuntime) InspectDaemonInfo(_ context.Context) (*runtime.DaemonInfo,
 }
 func (f *fakeRuntime) GetContainerStats(_ context.Context, _ string) (*runtime.ContainerStats, error) {
 	return &runtime.ContainerStats{}, nil
+}
+func (f *fakeRuntime) GetContainerLogs(_ context.Context, _ string, _ int) (string, error) {
+	return "", nil
+}
+func (f *fakeRuntime) StreamContainerLogs(_ context.Context, _ string, _ int) (io.ReadCloser, error) {
+	return nil, nil
 }
 
 type fakeStore struct {

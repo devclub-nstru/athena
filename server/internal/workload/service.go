@@ -3,12 +3,17 @@ package workload
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
+	"regexp"
 	"strings"
 
 	"github.com/devclub-nstru/athena/internal/apperror"
 	"github.com/devclub-nstru/athena/internal/audit"
 	"github.com/devclub-nstru/athena/internal/crypto"
+	"github.com/devclub-nstru/athena/internal/infraspec"
+	"github.com/devclub-nstru/athena/internal/runtime"
 )
 
 // TriggerFunc notifies the scheduler controller to reconcile immediately.
@@ -20,6 +25,7 @@ type Service struct {
 	repo    Repository
 	cipher  *crypto.Cipher
 	audit   *audit.Service
+	rt      runtime.Runtime
 	logger  *slog.Logger
 	trigger TriggerFunc
 }
@@ -35,6 +41,11 @@ func NewService(repo Repository, cipher *crypto.Cipher, auditSvc *audit.Service,
 		audit:  auditSvc,
 		logger: logger,
 	}
+}
+
+// SetRuntime attaches the container runtime for live log streaming.
+func (s *Service) SetRuntime(rt runtime.Runtime) {
+	s.rt = rt
 }
 
 // SetTrigger registers the scheduler nudge callback invoked after mutations.
@@ -124,7 +135,29 @@ func (s *Service) GetProjectDetail(ctx context.Context, id string) (*ProjectDeta
 	if err != nil {
 		return nil, apperror.Internal("failed to list shared infra")
 	}
-	return &ProjectDetailResponse{Project: *p, Workloads: workloads, SharedInfra: shared}, nil
+	allEdges, err := s.repo.ListDependencyEdges(ctx)
+	if err != nil {
+		return nil, apperror.Internal("failed to load dependency edges")
+	}
+	inProject := make(map[string]bool, len(workloads)+len(shared))
+	for _, w := range workloads {
+		inProject[w.ID] = true
+	}
+	for _, w := range shared {
+		inProject[w.ID] = true
+	}
+	edges := make([]DependencyEdge, 0)
+	for wID, deps := range allEdges {
+		if !inProject[wID] {
+			continue
+		}
+		for _, depID := range deps {
+			if inProject[depID] {
+				edges = append(edges, DependencyEdge{WorkloadID: wID, DependsOnID: depID})
+			}
+		}
+	}
+	return &ProjectDetailResponse{Project: *p, Workloads: workloads, SharedInfra: shared, Edges: edges}, nil
 }
 
 func (s *Service) UpdateProject(ctx context.Context, id string, req UpdateProjectRequest) (*Project, error) {
@@ -214,14 +247,34 @@ func (s *Service) CreateWorkload(ctx context.Context, actorID, actorRole string,
 		createdBy = &actorID
 	}
 
+	volumes := req.Volumes
+	// If created from a backend infra spec, enforce image, replica rules, and volumes server-side.
+	if req.SpecID != nil && strings.TrimSpace(*req.SpecID) != "" {
+		spec := infraspec.FindByID(strings.TrimSpace(*req.SpecID))
+		if spec == nil {
+			return nil, apperror.BadRequest("invalid_spec", "unsupported infra spec")
+		}
+		image = spec.Image
+		req.Kind = KindInfra
+		if !spec.SupportsReplicas {
+			req.DesiredReplicas = 1
+		}
+		volumes = make([]VolumeMount, 0, len(spec.Volumes))
+		for _, v := range spec.Volumes {
+			volumes = append(volumes, VolumeMount{Name: v.Name, ContainerPath: v.ContainerPath})
+		}
+	}
+
 	w, err := s.repo.CreateWorkload(ctx, &Workload{
 		ProjectID:       req.ProjectID,
+		SpecID:          req.SpecID,
 		Kind:            req.Kind,
 		Name:            name,
 		Slug:            slug,
 		Image:           image,
 		DesiredReplicas: req.DesiredReplicas,
 		Status:          StatusPending,
+		Volumes:         volumes,
 		CreatedBy:       createdBy,
 	})
 	if errors.Is(err, ErrConflict) {
@@ -330,6 +383,21 @@ func (s *Service) UpdateWorkload(ctx context.Context, actorID, actorRole, id str
 		if err := s.repo.ReplacePorts(ctx, id, ports); err != nil {
 			return nil, apperror.Internal("failed to update ports")
 		}
+		// Port changes require container recreation to take effect.
+		s.stopAndRemoveWorkloadContainers(ctx, id)
+		_ = s.repo.ReplaceInstances(ctx, id, nil)
+	}
+	if req.Volumes != nil {
+		vols, err := normalizeVolumes(req.Volumes)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.repo.UpdateWorkloadVolumes(ctx, id, vols); err != nil {
+			return nil, apperror.Internal("failed to update volumes")
+		}
+		// Volume mount changes require container recreation to take effect.
+		s.stopAndRemoveWorkloadContainers(ctx, id)
+		_ = s.repo.ReplaceInstances(ctx, id, nil)
 	}
 	s.recordAudit(ctx, audit.Event{
 		Action:     audit.ActionWorkloadUpdated,
@@ -367,7 +435,20 @@ func (s *Service) ScaleWorkload(ctx context.Context, actorID, actorRole, id stri
 	return w, nil
 }
 
+// DeleteWorkload removes the workload record along with its Docker containers
+// and any named persistent volumes.
 func (s *Service) DeleteWorkload(ctx context.Context, actorID, actorRole, id string) error {
+	wl, err := s.repo.FindWorkloadByID(ctx, id)
+	if errors.Is(err, ErrNotFound) {
+		return apperror.NotFound("workload_not_found", "workload not found")
+	}
+	if err != nil {
+		return apperror.Internal("failed to load workload")
+	}
+
+	s.stopAndRemoveWorkloadContainers(ctx, id)
+	s.removeWorkloadVolumes(ctx, wl)
+
 	if err := s.repo.DeleteWorkload(ctx, id); errors.Is(err, ErrNotFound) {
 		return apperror.NotFound("workload_not_found", "workload not found")
 	} else if err != nil {
@@ -380,9 +461,362 @@ func (s *Service) DeleteWorkload(ctx context.Context, actorID, actorRole, id str
 		ActorRole:  actorRole,
 		TargetType: audit.TargetWorkload,
 		TargetID:   id,
+		Metadata:   map[string]any{"slug": wl.Slug, "volumes_removed": len(wl.Volumes)},
 	})
 	s.notifyScheduler()
 	return nil
+}
+
+// RecreateWorkload stops and removes a workload's containers (and optionally
+// deletes its persistent volumes so init scripts like Postgres re-run).
+func (s *Service) RecreateWorkload(ctx context.Context, actorID, actorRole, id string, resetVolumes bool) error {
+	wl, err := s.repo.FindWorkloadByID(ctx, id)
+	if errors.Is(err, ErrNotFound) {
+		return apperror.NotFound("workload_not_found", "workload not found")
+	}
+	if err != nil {
+		return apperror.Internal("failed to load workload")
+	}
+
+	s.stopAndRemoveWorkloadContainers(ctx, id)
+	if resetVolumes {
+		s.removeWorkloadVolumes(ctx, wl)
+	}
+	_ = s.repo.ReplaceInstances(ctx, id, nil)
+	_ = s.repo.UpdateWorkloadStatus(ctx, id, StatusPending, "")
+
+	s.recordAudit(ctx, audit.Event{
+		Action:     audit.ActionWorkloadUpdated,
+		Outcome:    audit.OutcomeSuccess,
+		ActorID:    actorID,
+		ActorRole:  actorRole,
+		TargetType: audit.TargetWorkload,
+		TargetID:   id,
+		Metadata:   map[string]any{"recreated": true, "reset_volumes": resetVolumes},
+	})
+	s.notifyScheduler()
+	return nil
+}
+
+func (s *Service) stopAndRemoveWorkloadContainers(ctx context.Context, workloadID string) {
+	if s.rt == nil || !s.rt.IsHealthy() {
+		return
+	}
+	instances, err := s.repo.ListInstances(ctx, workloadID)
+	if err != nil {
+		return
+	}
+	for _, inst := range instances {
+		_ = s.rt.StopContainer(ctx, inst.ContainerID, 10)
+		_ = s.rt.RemoveContainer(ctx, inst.ContainerID, true)
+	}
+}
+
+func (s *Service) removeWorkloadVolumes(ctx context.Context, wl *Workload) {
+	if s.rt == nil || !s.rt.IsHealthy() || wl == nil {
+		return
+	}
+	for _, v := range wl.Volumes {
+		if v.Name == "" {
+			continue
+		}
+		volName := fmt.Sprintf("athena-%s-%s", wl.Slug, v.Name)
+		if err := s.rt.RemoveVolume(ctx, volName, true); err != nil {
+			s.logger.Warn("remove volume failed", "volume", volName, "error", err)
+		}
+	}
+}
+
+var pgIdentRegex = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`)
+
+// ListPostgresDatabases lists non-template databases inside a running Postgres workload.
+func (s *Service) ListPostgresDatabases(ctx context.Context, workloadID string) ([]string, error) {
+	containerID, pgUser, pgDB, err := s.resolvePostgresExecTarget(ctx, workloadID)
+	if err != nil {
+		return nil, err
+	}
+	out, err := s.rt.ExecInContainer(ctx, containerID, []string{
+		"psql", "-U", pgUser, "-d", pgDB, "-t", "-A",
+		"-c", "SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname;",
+	})
+	if err != nil {
+		s.logger.Warn("list postgres databases failed", "workload_id", workloadID, "error", err)
+		return nil, apperror.ServiceUnavailable("postgres_exec_failed", "failed to query databases from PostgreSQL container")
+	}
+	dbs := make([]string, 0)
+	for _, line := range strings.Split(out, "\n") {
+		if name := strings.TrimSpace(line); name != "" {
+			dbs = append(dbs, name)
+		}
+	}
+	return dbs, nil
+}
+
+// CreatePostgresDatabase creates a new database inside a running Postgres workload.
+func (s *Service) CreatePostgresDatabase(ctx context.Context, actorID, actorRole, workloadID, dbName string) error {
+	dbName = strings.TrimSpace(dbName)
+	if !pgIdentRegex.MatchString(dbName) {
+		return apperror.BadRequest("invalid_database_name", "database name must match ^[a-zA-Z_][a-zA-Z0-9_]{0,62}$")
+	}
+	containerID, pgUser, pgDB, err := s.resolvePostgresExecTarget(ctx, workloadID)
+	if err != nil {
+		return err
+	}
+	_, err = s.rt.ExecInContainer(ctx, containerID, []string{
+		"psql", "-U", pgUser, "-d", pgDB,
+		"-c", fmt.Sprintf(`CREATE DATABASE "%s";`, dbName),
+	})
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "already exists") {
+			return apperror.Conflict("database_exists", "a database with this name already exists")
+		}
+		s.logger.Warn("create postgres database failed", "workload_id", workloadID, "db", dbName, "error", err)
+		return apperror.ServiceUnavailable("postgres_exec_failed", "failed to create database inside PostgreSQL container")
+	}
+	s.recordAudit(ctx, audit.Event{
+		Action:     audit.ActionWorkloadUpdated,
+		Outcome:    audit.OutcomeSuccess,
+		ActorID:    actorID,
+		ActorRole:  actorRole,
+		TargetType: audit.TargetWorkload,
+		TargetID:   workloadID,
+		Metadata:   map[string]any{"created_database": dbName},
+	})
+	return nil
+}
+
+// DropPostgresDatabase terminates active connections and drops a database
+// inside a running Postgres workload. Protects system and primary databases.
+func (s *Service) DropPostgresDatabase(ctx context.Context, actorID, actorRole, workloadID, dbName string) error {
+	dbName = strings.TrimSpace(dbName)
+	if !pgIdentRegex.MatchString(dbName) {
+		return apperror.BadRequest("invalid_database_name", "invalid database name")
+	}
+	containerID, pgUser, pgDB, err := s.resolvePostgresExecTarget(ctx, workloadID)
+	if err != nil {
+		return err
+	}
+	if dbName == "postgres" || dbName == pgDB {
+		return apperror.Conflict("protected_database", "cannot drop the primary or system postgres database")
+	}
+	sql := fmt.Sprintf(
+		`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '%s' AND pid <> pg_backend_pid(); DROP DATABASE "%s";`,
+		dbName, dbName,
+	)
+	if _, err := s.rt.ExecInContainer(ctx, containerID, []string{
+		"psql", "-v", "ON_ERROR_STOP=1", "-U", pgUser, "-d", pgDB, "-c", sql,
+	}); err != nil {
+		s.logger.Warn("drop postgres database failed", "workload_id", workloadID, "db", dbName, "error", err)
+		return apperror.ServiceUnavailable("postgres_exec_failed", "failed to drop database")
+	}
+	s.recordAudit(ctx, audit.Event{
+		Action:     audit.ActionWorkloadUpdated,
+		Outcome:    audit.OutcomeSuccess,
+		ActorID:    actorID,
+		ActorRole:  actorRole,
+		TargetType: audit.TargetWorkload,
+		TargetID:   workloadID,
+		Metadata:   map[string]any{"dropped_database": dbName},
+	})
+	return nil
+}
+
+// ListPostgresRoles lists non-internal roles inside a running Postgres workload.
+func (s *Service) ListPostgresRoles(ctx context.Context, workloadID string) ([]PostgresRole, error) {
+	containerID, pgUser, pgDB, err := s.resolvePostgresExecTarget(ctx, workloadID)
+	if err != nil {
+		return nil, err
+	}
+	out, err := s.rt.ExecInContainer(ctx, containerID, []string{
+		"psql", "-U", pgUser, "-d", pgDB, "-t", "-A", "-F", "|",
+		"-c", "SELECT rolname, rolsuper, rolcanlogin, rolcreatedb FROM pg_roles WHERE rolname NOT LIKE 'pg_%' ORDER BY rolname;",
+	})
+	if err != nil {
+		s.logger.Warn("list postgres roles failed", "workload_id", workloadID, "error", err)
+		return nil, apperror.ServiceUnavailable("postgres_exec_failed", "failed to list PostgreSQL roles")
+	}
+	roles := make([]PostgresRole, 0)
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "|")
+		if len(parts) != 4 {
+			continue
+		}
+		roles = append(roles, PostgresRole{
+			Name:      parts[0],
+			Superuser: parts[1] == "t",
+			CanLogin:  parts[2] == "t",
+			CreateDB:  parts[3] == "t",
+		})
+	}
+	return roles, nil
+}
+
+// CreatePostgresRole creates a new role/user inside a running Postgres workload.
+func (s *Service) CreatePostgresRole(ctx context.Context, actorID, actorRole, workloadID string, req CreatePostgresRoleRequest) error {
+	name := strings.TrimSpace(req.Name)
+	if !pgIdentRegex.MatchString(name) {
+		return apperror.BadRequest("invalid_role_name", "role name must match ^[a-zA-Z_][a-zA-Z0-9_]{0,62}$")
+	}
+	if req.CanLogin && req.Password == "" {
+		return apperror.BadRequest("password_required", "password is required for login roles")
+	}
+	containerID, pgUser, pgDB, err := s.resolvePostgresExecTarget(ctx, workloadID)
+	if err != nil {
+		return err
+	}
+
+	opts := make([]string, 0, 3)
+	if req.CanLogin {
+		opts = append(opts, "LOGIN")
+	} else {
+		opts = append(opts, "NOLOGIN")
+	}
+	if req.CreateDB {
+		opts = append(opts, "CREATEDB")
+	}
+	if req.Password != "" {
+		opts = append(opts, fmt.Sprintf("PASSWORD '%s'", escapePGLiteral(req.Password)))
+	}
+
+	sql := fmt.Sprintf(`CREATE ROLE "%s" WITH %s;`, name, strings.Join(opts, " "))
+	if grantDB := strings.TrimSpace(req.GrantDB); grantDB != "" {
+		if !pgIdentRegex.MatchString(grantDB) {
+			return apperror.BadRequest("invalid_database_name", "invalid grant_db name")
+		}
+		sql += fmt.Sprintf(` GRANT ALL PRIVILEGES ON DATABASE "%s" TO "%s";`, grantDB, name)
+	}
+
+	if _, err := s.rt.ExecInContainer(ctx, containerID, []string{
+		"psql", "-v", "ON_ERROR_STOP=1", "-U", pgUser, "-d", pgDB, "-c", sql,
+	}); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "already exists") {
+			return apperror.Conflict("role_exists", "a role with this name already exists")
+		}
+		s.logger.Warn("create postgres role failed", "workload_id", workloadID, "role", name, "error", err)
+		return apperror.ServiceUnavailable("postgres_exec_failed", "failed to create PostgreSQL role")
+	}
+	s.recordAudit(ctx, audit.Event{
+		Action:     audit.ActionWorkloadUpdated,
+		Outcome:    audit.OutcomeSuccess,
+		ActorID:    actorID,
+		ActorRole:  actorRole,
+		TargetType: audit.TargetWorkload,
+		TargetID:   workloadID,
+		Metadata:   map[string]any{"created_pg_role": name, "grant_db": req.GrantDB},
+	})
+	return nil
+}
+
+// UpdatePostgresRolePassword updates a role's live password via ALTER ROLE.
+func (s *Service) UpdatePostgresRolePassword(ctx context.Context, actorID, actorRole, workloadID, roleName, newPassword string) error {
+	roleName = strings.TrimSpace(roleName)
+	if !pgIdentRegex.MatchString(roleName) {
+		return apperror.BadRequest("invalid_role_name", "invalid role name")
+	}
+	if newPassword == "" {
+		return apperror.BadRequest("password_required", "password is required")
+	}
+	containerID, pgUser, pgDB, err := s.resolvePostgresExecTarget(ctx, workloadID)
+	if err != nil {
+		return err
+	}
+	sql := fmt.Sprintf(`ALTER ROLE "%s" WITH PASSWORD '%s';`, roleName, escapePGLiteral(newPassword))
+	if _, err := s.rt.ExecInContainer(ctx, containerID, []string{
+		"psql", "-v", "ON_ERROR_STOP=1", "-U", pgUser, "-d", pgDB, "-c", sql,
+	}); err != nil {
+		s.logger.Warn("alter postgres role password failed", "workload_id", workloadID, "role", roleName, "error", err)
+		return apperror.ServiceUnavailable("postgres_exec_failed", "failed to update role password")
+	}
+	s.recordAudit(ctx, audit.Event{
+		Action:     audit.ActionWorkloadUpdated,
+		Outcome:    audit.OutcomeSuccess,
+		ActorID:    actorID,
+		ActorRole:  actorRole,
+		TargetType: audit.TargetWorkload,
+		TargetID:   workloadID,
+		Metadata:   map[string]any{"rotated_pg_role_password": roleName},
+	})
+	return nil
+}
+
+// DropPostgresRole removes a non-primary role from a running Postgres workload.
+func (s *Service) DropPostgresRole(ctx context.Context, actorID, actorRole, workloadID, roleName string) error {
+	roleName = strings.TrimSpace(roleName)
+	if !pgIdentRegex.MatchString(roleName) {
+		return apperror.BadRequest("invalid_role_name", "invalid role name")
+	}
+	containerID, pgUser, pgDB, err := s.resolvePostgresExecTarget(ctx, workloadID)
+	if err != nil {
+		return err
+	}
+	if roleName == pgUser {
+		return apperror.Conflict("protected_role", "cannot drop the primary PostgreSQL superuser role")
+	}
+	sql := fmt.Sprintf(`DROP ROLE "%s";`, roleName)
+	if _, err := s.rt.ExecInContainer(ctx, containerID, []string{
+		"psql", "-v", "ON_ERROR_STOP=1", "-U", pgUser, "-d", pgDB, "-c", sql,
+	}); err != nil {
+		s.logger.Warn("drop postgres role failed", "workload_id", workloadID, "role", roleName, "error", err)
+		return apperror.ServiceUnavailable("postgres_exec_failed", "failed to drop role (it may still own objects or databases)")
+	}
+	s.recordAudit(ctx, audit.Event{
+		Action:     audit.ActionWorkloadUpdated,
+		Outcome:    audit.OutcomeSuccess,
+		ActorID:    actorID,
+		ActorRole:  actorRole,
+		TargetType: audit.TargetWorkload,
+		TargetID:   workloadID,
+		Metadata:   map[string]any{"dropped_pg_role": roleName},
+	})
+	return nil
+}
+
+func escapePGLiteral(s string) string {
+	return strings.ReplaceAll(s, "'", "''")
+}
+
+func (s *Service) resolvePostgresExecTarget(ctx context.Context, workloadID string) (containerID, pgUser, pgDB string, err error) {
+	if s.rt == nil || !s.rt.IsHealthy() {
+		return "", "", "", apperror.ServiceUnavailable("docker_unavailable", "Docker daemon is unreachable")
+	}
+	wl, err := s.repo.FindWorkloadByID(ctx, workloadID)
+	if errors.Is(err, ErrNotFound) {
+		return "", "", "", apperror.NotFound("workload_not_found", "workload not found")
+	}
+	if err != nil {
+		return "", "", "", apperror.Internal("failed to load workload")
+	}
+	if wl.SpecID == nil || *wl.SpecID != "postgres" {
+		return "", "", "", apperror.BadRequest("not_postgres", "database management is only available for PostgreSQL workloads")
+	}
+
+	instances, err := s.repo.ListInstances(ctx, workloadID)
+	if err != nil || len(instances) == 0 {
+		return "", "", "", apperror.Conflict("no_running_instance", "PostgreSQL container is not running yet")
+	}
+	containerID = instances[0].ContainerID
+
+	pgUser = "postgres"
+	pgDB = "postgres"
+	if recs, err := s.repo.ListEnvVars(ctx, workloadID); err == nil {
+		for _, rec := range recs {
+			if rec.Key == "POSTGRES_USER" {
+				if v, decErr := s.cipher.Decrypt(rec.ValueEncrypted); decErr == nil && v != "" {
+					pgUser = v
+				}
+			}
+			if rec.Key == "POSTGRES_DB" {
+				if v, decErr := s.cipher.Decrypt(rec.ValueEncrypted); decErr == nil && v != "" {
+					pgDB = v
+				}
+			}
+		}
+	}
+	return containerID, pgUser, pgDB, nil
 }
 
 func (s *Service) SetEnvVars(ctx context.Context, actorID, actorRole, workloadID string, vars []EnvVarInput) error {
@@ -517,6 +951,69 @@ func (s *Service) ListInstances(ctx context.Context, workloadID string) ([]Insta
 	return s.repo.ListInstances(ctx, workloadID)
 }
 
+// GetLogs fetches recent Docker container stdout/stderr for a workload replica.
+func (s *Service) GetLogs(ctx context.Context, workloadID string, replicaIndex, tail int) (*LogsResponse, error) {
+	if s.rt == nil || !s.rt.IsHealthy() {
+		return nil, apperror.ServiceUnavailable("docker_unavailable", "Docker daemon is unreachable")
+	}
+	instances, err := s.repo.ListInstances(ctx, workloadID)
+	if err != nil {
+		return nil, apperror.Internal("failed to load workload instances")
+	}
+	if len(instances) == 0 {
+		return &LogsResponse{WorkloadID: workloadID, ReplicaIndex: replicaIndex, Logs: ""}, nil
+	}
+
+	target := instances[0]
+	for _, inst := range instances {
+		if inst.ReplicaIndex == replicaIndex {
+			target = inst
+			break
+		}
+	}
+
+	logs, err := s.rt.GetContainerLogs(ctx, target.ContainerID, tail)
+	if err != nil {
+		s.logger.Warn("fetch container logs failed", "workload_id", workloadID, "container_id", target.ContainerID, "error", err)
+		return nil, apperror.ServiceUnavailable("logs_unavailable", "failed to fetch container logs")
+	}
+	return &LogsResponse{
+		WorkloadID:   workloadID,
+		ReplicaIndex: target.ReplicaIndex,
+		ContainerID:  target.ContainerID,
+		Logs:         logs,
+	}, nil
+}
+
+// OpenLogStream opens a live follow=true container log stream for SSE.
+func (s *Service) OpenLogStream(ctx context.Context, workloadID string, replicaIndex, tail int) (io.ReadCloser, string, error) {
+	if s.rt == nil || !s.rt.IsHealthy() {
+		return nil, "", apperror.ServiceUnavailable("docker_unavailable", "Docker daemon is unreachable")
+	}
+	instances, err := s.repo.ListInstances(ctx, workloadID)
+	if err != nil {
+		return nil, "", apperror.Internal("failed to load workload instances")
+	}
+	if len(instances) == 0 {
+		return nil, "", apperror.NotFound("no_instances", "no running container instances for this workload")
+	}
+
+	target := instances[0]
+	for _, inst := range instances {
+		if inst.ReplicaIndex == replicaIndex {
+			target = inst
+			break
+		}
+	}
+
+	stream, err := s.rt.StreamContainerLogs(ctx, target.ContainerID, tail)
+	if err != nil {
+		s.logger.Warn("open container log stream failed", "workload_id", workloadID, "container_id", target.ContainerID, "error", err)
+		return nil, "", apperror.ServiceUnavailable("logs_unavailable", "failed to open container log stream")
+	}
+	return stream, target.ContainerID, nil
+}
+
 func (s *Service) upsertEnv(ctx context.Context, workloadID string, vars []EnvVarInput) error {
 	records := make([]EnvVarRecord, 0, len(vars))
 	for _, v := range vars {
@@ -581,4 +1078,25 @@ func normalizePorts(inputs []PortInput) ([]Port, error) {
 		})
 	}
 	return ports, nil
+}
+
+func normalizeVolumes(inputs []VolumeMount) ([]VolumeMount, error) {
+	vols := make([]VolumeMount, 0, len(inputs))
+	seen := make(map[string]bool, len(inputs))
+	for _, v := range inputs {
+		name := Slugify(v.Name)
+		path := strings.TrimSpace(v.ContainerPath)
+		if name == "" {
+			return nil, apperror.BadRequest("invalid_volume_name", "volume name is required")
+		}
+		if !strings.HasPrefix(path, "/") {
+			return nil, apperror.BadRequest("invalid_volume_path", "container_path must be an absolute path starting with /")
+		}
+		if seen[name] {
+			return nil, apperror.BadRequest("duplicate_volume", "volume names must be unique")
+		}
+		seen[name] = true
+		vols = append(vols, VolumeMount{Name: name, ContainerPath: path})
+	}
+	return vols, nil
 }

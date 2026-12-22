@@ -70,7 +70,7 @@ export function Select<T extends string = string>({
       {open && (
         <ul
           role="listbox"
-          className="absolute left-0 z-30 mt-1 w-full min-w-[140px] overflow-hidden rounded-md border border-border bg-surface-elevated p-1"
+          className="absolute left-0 z-50 mt-1 max-h-60 w-full min-w-[140px] overflow-y-auto rounded-md border border-border bg-surface-elevated p-1 shadow-lg"
         >
           {options.map((opt) => {
             const active = opt.value === value;
