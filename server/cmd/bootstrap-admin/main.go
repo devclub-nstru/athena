@@ -62,13 +62,17 @@ func run() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	db, err := database.New(ctx, cfg.Database)
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	db, err := database.New(ctx, cfg.Database, logger)
 	if err != nil {
-		return fmt.Errorf("connect database: %w", err)
+		return fmt.Errorf("init database: %w", err)
 	}
 	defer db.Close()
+	if err := db.Ping(ctx); err != nil {
+		return fmt.Errorf("connect database: %w", err)
+	}
 
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	repo := auth.NewPostgresRepository(db.Pool)
 	svc := auth.NewService(cfg, repo, signer, logger)
 

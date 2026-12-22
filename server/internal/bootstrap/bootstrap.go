@@ -25,9 +25,9 @@ func New(ctx context.Context) (*application.App, *http.Server, error) {
 
 	logger := newLogger(cfg.Env)
 
-	db, err := database.New(ctx, cfg.Database)
+	db, err := database.New(ctx, cfg.Database, logger)
 	if err != nil {
-		return nil, nil, fmt.Errorf("connect database: %w", err)
+		return nil, nil, fmt.Errorf("init database: %w", err)
 	}
 
 	var authSvc *auth.Service

@@ -30,6 +30,9 @@ func run() error {
 	}
 	defer app.Close()
 
+	if app.DB != nil {
+		app.DB.StartMonitor(ctx)
+	}
 	if app.Auth != nil {
 		app.Auth.StartSessionCleanup(ctx, auth.DefaultSessionCleanupInterval, auth.DefaultSessionRetention)
 	}
