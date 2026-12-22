@@ -13,6 +13,7 @@ import (
 	"github.com/devclub-nstru/athena/internal/config"
 	"github.com/devclub-nstru/athena/internal/crypto"
 	"github.com/devclub-nstru/athena/internal/database"
+	"github.com/devclub-nstru/athena/internal/infraops"
 	"github.com/devclub-nstru/athena/internal/ratelimit"
 	"github.com/devclub-nstru/athena/internal/router"
 	"github.com/devclub-nstru/athena/internal/runtime"
@@ -82,6 +83,7 @@ func New(ctx context.Context) (*application.App, *http.Server, error) {
 	workloadRepo := workload.NewPostgresRepository(db.Pool)
 	workloadSvc := workload.NewService(workloadRepo, cipher, auditSvc, logger)
 	workloadSvc.SetRuntime(dockerClient)
+	infraOps := infraops.NewBundle(workloadSvc, dockerClient, auditSvc, logger)
 	ctrl := scheduler.NewController(workloadRepo, workloadSvc, dockerClient, cfg.Docker.Network, cfg.Docker.ReconcileInterval, logger)
 	workloadSvc.SetTrigger(ctrl.Trigger)
 
@@ -98,7 +100,7 @@ func New(ctx context.Context) (*application.App, *http.Server, error) {
 		IdleTTL:    cfg.RateLimit.IdleTTL,
 	})
 
-	app := application.New(cfg, logger, db, authSvc, auditSvc, dockerClient, telemetryCollector, workloadSvc, ctrl, unauthLimiter, authLimiter)
+	app := application.New(cfg, logger, db, authSvc, auditSvc, dockerClient, telemetryCollector, workloadSvc, infraOps, ctrl, unauthLimiter, authLimiter)
 	handler := router.New(app)
 
 	srv := &http.Server{

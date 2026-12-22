@@ -9,6 +9,7 @@ import (
 	"github.com/devclub-nstru/athena/internal/auth"
 	"github.com/devclub-nstru/athena/internal/dockerhub"
 	"github.com/devclub-nstru/athena/internal/health"
+	"github.com/devclub-nstru/athena/internal/infraops"
 	"github.com/devclub-nstru/athena/internal/infraspec"
 	appmiddleware "github.com/devclub-nstru/athena/internal/middleware"
 	"github.com/devclub-nstru/athena/internal/ratelimit"
@@ -68,7 +69,10 @@ func New(app *application.App) *chi.Mux {
 						Get("/api/dockerhub/tags", hubClient.TagsHandler)
 					authed.Get("/api/infra/specs", infraspec.ListHandler)
 					authed.Mount("/api/projects", workload.ProjectRoutes(app.Workloads))
-					authed.Mount("/api/workloads", workload.WorkloadRoutes(app.Workloads))
+					authed.Route("/api/workloads", func(wr chi.Router) {
+						workload.MountWorkloadRoutes(wr, app.Workloads)
+						infraops.MountRoutes(wr, app.InfraOps)
+					})
 				}
 
 				if app.Audit != nil {

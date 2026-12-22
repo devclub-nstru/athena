@@ -7,6 +7,7 @@ import (
 	"github.com/devclub-nstru/athena/internal/auth"
 	"github.com/devclub-nstru/athena/internal/config"
 	"github.com/devclub-nstru/athena/internal/database"
+	"github.com/devclub-nstru/athena/internal/infraops"
 	"github.com/devclub-nstru/athena/internal/ratelimit"
 	"github.com/devclub-nstru/athena/internal/runtime"
 	"github.com/devclub-nstru/athena/internal/scheduler"
@@ -25,6 +26,7 @@ type App struct {
 	Runtime       runtime.Runtime
 	Telemetry     *telemetry.Collector
 	Workloads     *workload.Service
+	InfraOps      *infraops.Bundle
 	Scheduler     *scheduler.Controller
 	UnauthLimiter *ratelimit.Limiter
 	AuthLimiter   *ratelimit.Limiter
@@ -40,6 +42,7 @@ func New(
 	rt runtime.Runtime,
 	tel *telemetry.Collector,
 	workloadSvc *workload.Service,
+	infraOps *infraops.Bundle,
 	ctrl *scheduler.Controller,
 	unauthLimiter *ratelimit.Limiter,
 	authLimiter *ratelimit.Limiter,
@@ -53,6 +56,7 @@ func New(
 		Runtime:       rt,
 		Telemetry:     tel,
 		Workloads:     workloadSvc,
+		InfraOps:      infraOps,
 		Scheduler:     ctrl,
 		UnauthLimiter: unauthLimiter,
 		AuthLimiter:   authLimiter,

@@ -13,20 +13,18 @@ import {
   useRevealEnvMutation,
   useSetEnvMutation,
 } from "@/lib/queries";
-import type { EnvVarInput, EnvVarView } from "@/lib/types";
-
-const PG_DESTRUCTIVE_KEYS = new Set([
-  "POSTGRES_PASSWORD",
-  "POSTGRES_USER",
-  "POSTGRES_DB",
-]);
+import type {
+  EnvVarInput,
+  EnvVarView,
+  InfraSpec,
+  WorkloadVolumeMount,
+} from "@/lib/types";
 
 interface EnvTabProps {
   workloadId: string;
   workloadName: string;
-  workloadSlug: string;
-  specId?: string;
-  hasVolumes: boolean;
+  spec?: InfraSpec;
+  volumes?: WorkloadVolumeMount[];
   env: EnvVarView[];
   canEdit: boolean;
 }
@@ -34,9 +32,8 @@ interface EnvTabProps {
 export function EnvTab({
   workloadId,
   workloadName,
-  workloadSlug,
-  specId,
-  hasVolumes,
+  spec,
+  volumes,
   env,
   canEdit,
 }: EnvTabProps) {
@@ -72,11 +69,9 @@ export function EnvTab({
   }
 
   function submitEntry(entry: EnvVarInput) {
-    if (
-      specId === "postgres" &&
-      hasVolumes &&
-      PG_DESTRUCTIVE_KEYS.has(entry.key)
-    ) {
+    const fieldSpec = spec?.env_fields.find((f) => f.key === entry.key);
+    const hasVolumes = Boolean(volumes && volumes.length > 0);
+    if (fieldSpec?.requires_volume_reset && hasVolumes) {
       setPendingDestructive(entry);
       return;
     }
@@ -337,7 +332,7 @@ export function EnvTab({
       <ConfirmTypeModal
         open={Boolean(pendingDestructive)}
         title="Volume will be wiped and remade"
-        description={`Changing ${pendingDestructive?.key ?? ""} on PostgreSQL requires recreating the persistent volume (athena-${workloadSlug}-pgdata). All existing databases and data inside this instance will be permanently deleted.`}
+        description={`Changing ${pendingDestructive?.key ?? ""} on ${spec?.name ?? workloadName} requires recreating the persistent volume(s) (${(volumes ?? []).map((v) => v.docker_volume_name || v.name).join(", ")}). All existing data inside this instance will be permanently deleted.`}
         confirmText={workloadName}
         confirmLabel="Wipe volume & apply"
         loading={setEnv.isPending || recreate.isPending}

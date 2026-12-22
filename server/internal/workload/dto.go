@@ -75,58 +75,6 @@ type LogsResponse struct {
 	Logs         string `json:"logs"`
 }
 
-// CreateDatabaseRequest creates a new database inside a Postgres workload.
-type CreateDatabaseRequest struct {
-	Name string `json:"name"`
-}
-
-// DatabasesResponse lists databases inside a Postgres workload.
-type DatabasesResponse struct {
-	Databases []string `json:"databases"`
-}
-
-// PostgresRole describes a role/user inside a running Postgres instance.
-type PostgresRole struct {
-	Name      string `json:"name"`
-	Superuser bool   `json:"superuser"`
-	CanLogin  bool   `json:"can_login"`
-	CreateDB  bool   `json:"create_db"`
-}
-
-// PostgresRolesResponse lists roles inside a Postgres workload.
-type PostgresRolesResponse struct {
-	Roles []PostgresRole `json:"roles"`
-}
-
-// CreatePostgresRoleRequest creates a new role/user inside a Postgres workload.
-type CreatePostgresRoleRequest struct {
-	Name     string `json:"name"`
-	Password string `json:"password"`
-	CanLogin bool   `json:"can_login"`
-	CreateDB bool   `json:"create_db"`
-	GrantDB  string `json:"grant_db,omitempty"`
-}
-
-// UpdatePostgresRolePasswordRequest changes a Postgres role's password.
-type UpdatePostgresRolePasswordRequest struct {
-	Password string `json:"password"`
-}
-
-// RedisInfoResponse holds parsed runtime metrics from Redis INFO + DBSIZE.
-type RedisInfoResponse struct {
-	Version          string  `json:"version"`
-	Role             string  `json:"role"`
-	UptimeSeconds    int64   `json:"uptime_seconds"`
-	ConnectedClients int64   `json:"connected_clients"`
-	UsedMemoryBytes  int64   `json:"used_memory_bytes"`
-	UsedMemoryHuman  string  `json:"used_memory_human"`
-	TotalKeys        int64   `json:"total_keys"`
-	KeyspaceHits     int64   `json:"keyspace_hits"`
-	KeyspaceMisses   int64   `json:"keyspace_misses"`
-	HitRatePercent   float64 `json:"hit_rate_percent"`
-	AOFEnabled       bool    `json:"aof_enabled"`
-}
-
 // UpdateWorkloadRequest updates mutable workload properties.
 type UpdateWorkloadRequest struct {
 	Name            *string       `json:"name,omitempty"`

@@ -398,7 +398,7 @@ function WorkloadDetailContent() {
                           ) : (
                             detail.workload.volumes.map((v) => (
                               <div key={v.name}>
-                                athena-{detail.workload.slug}-{v.name} →{" "}
+                                {v.docker_volume_name || v.name} →{" "}
                                 <span className="text-muted">
                                   {v.container_path}
                                 </span>
@@ -443,7 +443,7 @@ function WorkloadDetailContent() {
                             >
                               <div>
                                 <span className="text-foreground">
-                                  athena-{detail.workload.slug}-{v.name}
+                                  {v.docker_volume_name || v.name}
                                 </span>
                                 <span className="ml-2 text-subtle">
                                   → {v.container_path}
@@ -673,12 +673,8 @@ function WorkloadDetailContent() {
                     <EnvTab
                       workloadId={workloadId}
                       workloadName={detail.workload.name}
-                      workloadSlug={detail.workload.slug}
-                      specId={detail.workload.spec_id}
-                      hasVolumes={Boolean(
-                        detail.workload.volumes &&
-                          detail.workload.volumes.length > 0
-                      )}
+                      spec={matchedSpec}
+                      volumes={detail.workload.volumes}
                       env={detail.env}
                       canEdit={canEdit}
                     />
@@ -695,7 +691,7 @@ function WorkloadDetailContent() {
           <ConfirmTypeModal
             open={resetVolumesOpen}
             title="Wipe & reset volumes"
-            description={`This will stop ${detail.workload.name}, permanently DELETE persistent volume(s) (${(detail.workload.volumes ?? []).map((v) => `athena-${detail.workload.slug}-${v.name}`).join(", ")}), and start a brand-new container from scratch. All data inside those volumes will be lost.`}
+            description={`This will stop ${detail.workload.name}, permanently DELETE persistent volume(s) (${(detail.workload.volumes ?? []).map((v) => v.docker_volume_name || v.name).join(", ")}), and start a brand-new container from scratch. All data inside those volumes will be lost.`}
             confirmText={detail.workload.name}
             confirmLabel="Wipe volumes & restart"
             loading={recreateMutation.isPending}
@@ -711,7 +707,7 @@ function WorkloadDetailContent() {
             title={`Delete ${detail.workload.name}`}
             description={
               detail.workload.volumes && detail.workload.volumes.length > 0
-                ? `This will stop and remove all containers AND permanently delete persistent Docker volume(s): ${detail.workload.volumes.map((v) => `athena-${detail.workload.slug}-${v.name}`).join(", ")}. All data will be lost.`
+                ? `This will stop and remove all containers AND permanently delete persistent Docker volume(s): ${detail.workload.volumes.map((v) => v.docker_volume_name || v.name).join(", ")}. All data will be lost.`
                 : `This will stop and permanently remove ${detail.workload.name} and all of its containers.`
             }
             confirmText={detail.workload.name}

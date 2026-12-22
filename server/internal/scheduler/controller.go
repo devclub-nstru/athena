@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/devclub-nstru/athena/internal/infraspec"
 	"github.com/devclub-nstru/athena/internal/runtime"
 	"github.com/devclub-nstru/athena/internal/workload"
 )
@@ -201,7 +201,7 @@ func (c *Controller) reconcileWorkload(
 		for _, v := range w.Volumes {
 			if v.Name != "" && v.ContainerPath != "" {
 				volMounts = append(volMounts, runtime.VolumeMount{
-					VolumeName:    fmt.Sprintf("athena-%s-%s", w.Slug, v.Name),
+					VolumeName:    infraspec.DockerVolumeName(w.Slug, v.Name),
 					ContainerPath: v.ContainerPath,
 				})
 			}
@@ -294,26 +294,31 @@ func buildPortBindings(ports []workload.Port, bindExplicitHost bool) []runtime.P
 	return out
 }
 
-// buildSpecCommandAndVolumes customizes startup Cmd and volume mounts for
-// backend-managed infra specs such as Redis.
+// buildSpecCommandAndVolumes delegates startup Cmd and conditional volume
+// resolution to the infraspec module so scheduler stays spec-agnostic.
 func buildSpecCommandAndVolumes(w workload.Workload, env []string, vols []runtime.VolumeMount) ([]string, []runtime.VolumeMount) {
-	if w.SpecID == nil || *w.SpecID != "redis" {
+	if w.SpecID == nil || *w.SpecID == "" {
 		return nil, vols
 	}
-	envMap := make(map[string]string, len(env))
-	for _, entry := range env {
-		if k, v, ok := strings.Cut(entry, "="); ok {
-			envMap[k] = v
+	spec := infraspec.FindByID(*w.SpecID)
+	if spec == nil {
+		return nil, vols
+	}
+	envMap := infraspec.EnvMap(env)
+	cmd := spec.BuildCommand(envMap)
+	allowed := spec.ResolveVolumes(envMap)
+	if len(allowed) == len(spec.Volumes) {
+		return cmd, vols
+	}
+	allowedNames := make(map[string]struct{}, len(allowed))
+	for _, v := range allowed {
+		allowedNames[infraspec.DockerVolumeName(w.Slug, v.Name)] = struct{}{}
+	}
+	filtered := make([]runtime.VolumeMount, 0, len(vols))
+	for _, vm := range vols {
+		if _, ok := allowedNames[vm.VolumeName]; ok {
+			filtered = append(filtered, vm)
 		}
 	}
-	cmd := []string{"redis-server"}
-	if pw := envMap["REDIS_PASSWORD"]; pw != "" {
-		cmd = append(cmd, "--requirepass", pw)
-	}
-	aof := strings.ToLower(strings.TrimSpace(envMap["REDIS_AOF_ENABLED"]))
-	if aof == "no" || aof == "false" || aof == "0" {
-		return cmd, nil
-	}
-	cmd = append(cmd, "--appendonly", "yes", "--dir", "/data")
-	return cmd, vols
+	return cmd, filtered
 }

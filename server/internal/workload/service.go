@@ -3,11 +3,8 @@ package workload
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
-	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/devclub-nstru/athena/internal/apperror"
@@ -249,7 +246,7 @@ func (s *Service) CreateWorkload(ctx context.Context, actorID, actorRole string,
 	}
 
 	volumes := req.Volumes
-	// If created from a backend infra spec, enforce image, replica rules, and volumes server-side.
+	// If created from a backend infra spec, enforce image, replica rules, and volumes via infraspec.
 	if req.SpecID != nil && strings.TrimSpace(*req.SpecID) != "" {
 		spec := infraspec.FindByID(strings.TrimSpace(*req.SpecID))
 		if spec == nil {
@@ -260,23 +257,14 @@ func (s *Service) CreateWorkload(ctx context.Context, actorID, actorRole string,
 		if !spec.SupportsReplicas {
 			req.DesiredReplicas = 1
 		}
-		includeVolumes := true
-		if spec.ID == "redis" {
-			for _, ev := range req.Env {
-				if ev.Key == "REDIS_AOF_ENABLED" {
-					v := strings.ToLower(strings.TrimSpace(ev.Value))
-					if v == "no" || v == "false" || v == "0" {
-						includeVolumes = false
-					}
-					break
-				}
-			}
+		envMap := make(map[string]string, len(req.Env))
+		for _, ev := range req.Env {
+			envMap[ev.Key] = ev.Value
 		}
-		volumes = make([]VolumeMount, 0, len(spec.Volumes))
-		if includeVolumes {
-			for _, v := range spec.Volumes {
-				volumes = append(volumes, VolumeMount{Name: v.Name, ContainerPath: v.ContainerPath})
-			}
+		resolved := spec.ResolveVolumes(envMap)
+		volumes = make([]VolumeMount, 0, len(resolved))
+		for _, v := range resolved {
+			volumes = append(volumes, VolumeMount{Name: v.Name, ContainerPath: v.ContainerPath})
 		}
 	}
 
@@ -343,6 +331,11 @@ func (s *Service) GetWorkloadDetail(ctx context.Context, id string) (*WorkloadDe
 	}
 	if err != nil {
 		return nil, apperror.Internal("failed to load workload")
+	}
+	for i := range w.Volumes {
+		if w.Volumes[i].Name != "" {
+			w.Volumes[i].DockerVolumeName = infraspec.DockerVolumeName(w.Slug, w.Volumes[i].Name)
+		}
 	}
 	ports, err := s.repo.ListPorts(ctx, id)
 	if err != nil {
@@ -535,423 +528,50 @@ func (s *Service) removeWorkloadVolumes(ctx context.Context, wl *Workload) {
 		if v.Name == "" {
 			continue
 		}
-		volName := fmt.Sprintf("athena-%s-%s", wl.Slug, v.Name)
+		volName := infraspec.DockerVolumeName(wl.Slug, v.Name)
 		if err := s.rt.RemoveVolume(ctx, volName, true); err != nil {
 			s.logger.Warn("remove volume failed", "volume", volName, "error", err)
 		}
 	}
 }
 
-var pgIdentRegex = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`)
-
-// ListPostgresDatabases lists non-template databases inside a running Postgres workload.
-func (s *Service) ListPostgresDatabases(ctx context.Context, workloadID string) ([]string, error) {
-	containerID, pgUser, pgDB, err := s.resolvePostgresExecTarget(ctx, workloadID)
+// ResolveExecTarget resolves a running container and decrypted environment for
+// a curated infra workload, forming the narrow seam consumed by internal/infraops.
+func (s *Service) ResolveExecTarget(ctx context.Context, workloadID, expectedSpecID string) (*ExecTarget, error) {
+	if s.rt == nil || !s.rt.IsHealthy() {
+		return nil, apperror.ServiceUnavailable("docker_unavailable", "Docker daemon is unreachable")
+	}
+	wl, err := s.repo.FindWorkloadByID(ctx, workloadID)
+	if errors.Is(err, ErrNotFound) {
+		return nil, apperror.NotFound("workload_not_found", "workload not found")
+	}
 	if err != nil {
-		return nil, err
+		return nil, apperror.Internal("failed to load workload")
 	}
-	out, err := s.rt.ExecInContainer(ctx, containerID, []string{
-		"psql", "-U", pgUser, "-d", pgDB, "-t", "-A",
-		"-c", "SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname;",
-	})
-	if err != nil {
-		s.logger.Warn("list postgres databases failed", "workload_id", workloadID, "error", err)
-		return nil, apperror.ServiceUnavailable("postgres_exec_failed", "failed to query databases from PostgreSQL container")
+	if wl.SpecID == nil || *wl.SpecID != expectedSpecID {
+		return nil, apperror.BadRequest("spec_mismatch", "this operation is only available for "+expectedSpecID+" workloads")
 	}
-	dbs := make([]string, 0)
-	for _, line := range strings.Split(out, "\n") {
-		if name := strings.TrimSpace(line); name != "" {
-			dbs = append(dbs, name)
-		}
-	}
-	return dbs, nil
-}
-
-// CreatePostgresDatabase creates a new database inside a running Postgres workload.
-func (s *Service) CreatePostgresDatabase(ctx context.Context, actorID, actorRole, workloadID, dbName string) error {
-	dbName = strings.TrimSpace(dbName)
-	if !pgIdentRegex.MatchString(dbName) {
-		return apperror.BadRequest("invalid_database_name", "database name must match ^[a-zA-Z_][a-zA-Z0-9_]{0,62}$")
-	}
-	containerID, pgUser, pgDB, err := s.resolvePostgresExecTarget(ctx, workloadID)
-	if err != nil {
-		return err
-	}
-	_, err = s.rt.ExecInContainer(ctx, containerID, []string{
-		"psql", "-U", pgUser, "-d", pgDB,
-		"-c", fmt.Sprintf(`CREATE DATABASE "%s";`, dbName),
-	})
-	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "already exists") {
-			return apperror.Conflict("database_exists", "a database with this name already exists")
-		}
-		s.logger.Warn("create postgres database failed", "workload_id", workloadID, "db", dbName, "error", err)
-		return apperror.ServiceUnavailable("postgres_exec_failed", "failed to create database inside PostgreSQL container")
-	}
-	s.recordAudit(ctx, audit.Event{
-		Action:     audit.ActionWorkloadUpdated,
-		Outcome:    audit.OutcomeSuccess,
-		ActorID:    actorID,
-		ActorRole:  actorRole,
-		TargetType: audit.TargetWorkload,
-		TargetID:   workloadID,
-		Metadata:   map[string]any{"created_database": dbName},
-	})
-	return nil
-}
-
-// DropPostgresDatabase terminates active connections and drops a database
-// inside a running Postgres workload. Protects system and primary databases.
-func (s *Service) DropPostgresDatabase(ctx context.Context, actorID, actorRole, workloadID, dbName string) error {
-	dbName = strings.TrimSpace(dbName)
-	if !pgIdentRegex.MatchString(dbName) {
-		return apperror.BadRequest("invalid_database_name", "invalid database name")
-	}
-	containerID, pgUser, pgDB, err := s.resolvePostgresExecTarget(ctx, workloadID)
-	if err != nil {
-		return err
-	}
-	if dbName == "postgres" || dbName == pgDB {
-		return apperror.Conflict("protected_database", "cannot drop the primary or system postgres database")
-	}
-	sql := fmt.Sprintf(
-		`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '%s' AND pid <> pg_backend_pid(); DROP DATABASE "%s";`,
-		dbName, dbName,
-	)
-	if _, err := s.rt.ExecInContainer(ctx, containerID, []string{
-		"psql", "-v", "ON_ERROR_STOP=1", "-U", pgUser, "-d", pgDB, "-c", sql,
-	}); err != nil {
-		s.logger.Warn("drop postgres database failed", "workload_id", workloadID, "db", dbName, "error", err)
-		return apperror.ServiceUnavailable("postgres_exec_failed", "failed to drop database")
-	}
-	s.recordAudit(ctx, audit.Event{
-		Action:     audit.ActionWorkloadUpdated,
-		Outcome:    audit.OutcomeSuccess,
-		ActorID:    actorID,
-		ActorRole:  actorRole,
-		TargetType: audit.TargetWorkload,
-		TargetID:   workloadID,
-		Metadata:   map[string]any{"dropped_database": dbName},
-	})
-	return nil
-}
-
-// ListPostgresRoles lists non-internal roles inside a running Postgres workload.
-func (s *Service) ListPostgresRoles(ctx context.Context, workloadID string) ([]PostgresRole, error) {
-	containerID, pgUser, pgDB, err := s.resolvePostgresExecTarget(ctx, workloadID)
-	if err != nil {
-		return nil, err
-	}
-	out, err := s.rt.ExecInContainer(ctx, containerID, []string{
-		"psql", "-U", pgUser, "-d", pgDB, "-t", "-A", "-F", "|",
-		"-c", "SELECT rolname, rolsuper, rolcanlogin, rolcreatedb FROM pg_roles WHERE rolname NOT LIKE 'pg_%' ORDER BY rolname;",
-	})
-	if err != nil {
-		s.logger.Warn("list postgres roles failed", "workload_id", workloadID, "error", err)
-		return nil, apperror.ServiceUnavailable("postgres_exec_failed", "failed to list PostgreSQL roles")
-	}
-	roles := make([]PostgresRole, 0)
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		parts := strings.Split(line, "|")
-		if len(parts) != 4 {
-			continue
-		}
-		roles = append(roles, PostgresRole{
-			Name:      parts[0],
-			Superuser: parts[1] == "t",
-			CanLogin:  parts[2] == "t",
-			CreateDB:  parts[3] == "t",
-		})
-	}
-	return roles, nil
-}
-
-// CreatePostgresRole creates a new role/user inside a running Postgres workload.
-func (s *Service) CreatePostgresRole(ctx context.Context, actorID, actorRole, workloadID string, req CreatePostgresRoleRequest) error {
-	name := strings.TrimSpace(req.Name)
-	if !pgIdentRegex.MatchString(name) {
-		return apperror.BadRequest("invalid_role_name", "role name must match ^[a-zA-Z_][a-zA-Z0-9_]{0,62}$")
-	}
-	if req.CanLogin && req.Password == "" {
-		return apperror.BadRequest("password_required", "password is required for login roles")
-	}
-	containerID, pgUser, pgDB, err := s.resolvePostgresExecTarget(ctx, workloadID)
-	if err != nil {
-		return err
+	instances, err := s.repo.ListInstances(ctx, workloadID)
+	if err != nil || len(instances) == 0 {
+		return nil, apperror.Conflict("no_running_instance", "workload container is not running yet")
 	}
 
-	opts := make([]string, 0, 3)
-	if req.CanLogin {
-		opts = append(opts, "LOGIN")
-	} else {
-		opts = append(opts, "NOLOGIN")
-	}
-	if req.CreateDB {
-		opts = append(opts, "CREATEDB")
-	}
-	if req.Password != "" {
-		opts = append(opts, fmt.Sprintf("PASSWORD '%s'", escapePGLiteral(req.Password)))
-	}
-
-	sql := fmt.Sprintf(`CREATE ROLE "%s" WITH %s;`, name, strings.Join(opts, " "))
-	if grantDB := strings.TrimSpace(req.GrantDB); grantDB != "" {
-		if !pgIdentRegex.MatchString(grantDB) {
-			return apperror.BadRequest("invalid_database_name", "invalid grant_db name")
-		}
-		sql += fmt.Sprintf(` GRANT ALL PRIVILEGES ON DATABASE "%s" TO "%s";`, grantDB, name)
-	}
-
-	if _, err := s.rt.ExecInContainer(ctx, containerID, []string{
-		"psql", "-v", "ON_ERROR_STOP=1", "-U", pgUser, "-d", pgDB, "-c", sql,
-	}); err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "already exists") {
-			return apperror.Conflict("role_exists", "a role with this name already exists")
-		}
-		s.logger.Warn("create postgres role failed", "workload_id", workloadID, "role", name, "error", err)
-		return apperror.ServiceUnavailable("postgres_exec_failed", "failed to create PostgreSQL role")
-	}
-	s.recordAudit(ctx, audit.Event{
-		Action:     audit.ActionWorkloadUpdated,
-		Outcome:    audit.OutcomeSuccess,
-		ActorID:    actorID,
-		ActorRole:  actorRole,
-		TargetType: audit.TargetWorkload,
-		TargetID:   workloadID,
-		Metadata:   map[string]any{"created_pg_role": name, "grant_db": req.GrantDB},
-	})
-	return nil
-}
-
-// UpdatePostgresRolePassword updates a role's live password via ALTER ROLE.
-func (s *Service) UpdatePostgresRolePassword(ctx context.Context, actorID, actorRole, workloadID, roleName, newPassword string) error {
-	roleName = strings.TrimSpace(roleName)
-	if !pgIdentRegex.MatchString(roleName) {
-		return apperror.BadRequest("invalid_role_name", "invalid role name")
-	}
-	if newPassword == "" {
-		return apperror.BadRequest("password_required", "password is required")
-	}
-	containerID, pgUser, pgDB, err := s.resolvePostgresExecTarget(ctx, workloadID)
-	if err != nil {
-		return err
-	}
-	sql := fmt.Sprintf(`ALTER ROLE "%s" WITH PASSWORD '%s';`, roleName, escapePGLiteral(newPassword))
-	if _, err := s.rt.ExecInContainer(ctx, containerID, []string{
-		"psql", "-v", "ON_ERROR_STOP=1", "-U", pgUser, "-d", pgDB, "-c", sql,
-	}); err != nil {
-		s.logger.Warn("alter postgres role password failed", "workload_id", workloadID, "role", roleName, "error", err)
-		return apperror.ServiceUnavailable("postgres_exec_failed", "failed to update role password")
-	}
-	s.recordAudit(ctx, audit.Event{
-		Action:     audit.ActionWorkloadUpdated,
-		Outcome:    audit.OutcomeSuccess,
-		ActorID:    actorID,
-		ActorRole:  actorRole,
-		TargetType: audit.TargetWorkload,
-		TargetID:   workloadID,
-		Metadata:   map[string]any{"rotated_pg_role_password": roleName},
-	})
-	return nil
-}
-
-// DropPostgresRole removes a non-primary role from a running Postgres workload.
-func (s *Service) DropPostgresRole(ctx context.Context, actorID, actorRole, workloadID, roleName string) error {
-	roleName = strings.TrimSpace(roleName)
-	if !pgIdentRegex.MatchString(roleName) {
-		return apperror.BadRequest("invalid_role_name", "invalid role name")
-	}
-	containerID, pgUser, pgDB, err := s.resolvePostgresExecTarget(ctx, workloadID)
-	if err != nil {
-		return err
-	}
-	if roleName == pgUser {
-		return apperror.Conflict("protected_role", "cannot drop the primary PostgreSQL superuser role")
-	}
-	sql := fmt.Sprintf(`DROP ROLE "%s";`, roleName)
-	if _, err := s.rt.ExecInContainer(ctx, containerID, []string{
-		"psql", "-v", "ON_ERROR_STOP=1", "-U", pgUser, "-d", pgDB, "-c", sql,
-	}); err != nil {
-		s.logger.Warn("drop postgres role failed", "workload_id", workloadID, "role", roleName, "error", err)
-		return apperror.ServiceUnavailable("postgres_exec_failed", "failed to drop role (it may still own objects or databases)")
-	}
-	s.recordAudit(ctx, audit.Event{
-		Action:     audit.ActionWorkloadUpdated,
-		Outcome:    audit.OutcomeSuccess,
-		ActorID:    actorID,
-		ActorRole:  actorRole,
-		TargetType: audit.TargetWorkload,
-		TargetID:   workloadID,
-		Metadata:   map[string]any{"dropped_pg_role": roleName},
-	})
-	return nil
-}
-
-func escapePGLiteral(s string) string {
-	return strings.ReplaceAll(s, "'", "''")
-}
-
-// GetRedisInfo queries live metrics from a running Redis workload via redis-cli INFO + DBSIZE.
-func (s *Service) GetRedisInfo(ctx context.Context, workloadID string) (*RedisInfoResponse, error) {
-	containerID, password, err := s.resolveRedisExecTarget(ctx, workloadID)
-	if err != nil {
-		return nil, err
-	}
-
-	args := []string{"redis-cli", "--no-auth-warning"}
-	if password != "" {
-		args = append(args, "-a", password)
-	}
-	infoOut, err := s.rt.ExecInContainer(ctx, containerID, append(append([]string{}, args...), "INFO"))
-	if err != nil {
-		s.logger.Warn("redis INFO failed", "workload_id", workloadID, "error", err)
-		return nil, apperror.ServiceUnavailable("redis_exec_failed", "failed to fetch Redis INFO")
-	}
-
-	kv := make(map[string]string)
-	for _, line := range strings.Split(infoOut, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if k, v, ok := strings.Cut(line, ":"); ok {
-			kv[k] = v
+	envMap := make(map[string]string)
+	if recs, err := s.repo.ListEnvVars(ctx, workloadID); err == nil {
+		for _, rec := range recs {
+			if v, decErr := s.cipher.Decrypt(rec.ValueEncrypted); decErr == nil {
+				envMap[rec.Key] = v
+			}
 		}
 	}
 
-	var totalKeys int64
-	if dbsizeOut, err := s.rt.ExecInContainer(ctx, containerID, append(append([]string{}, args...), "DBSIZE")); err == nil {
-		totalKeys, _ = strconv.ParseInt(strings.TrimSpace(dbsizeOut), 10, 64)
-	}
-
-	uptime, _ := strconv.ParseInt(kv["uptime_in_seconds"], 10, 64)
-	clients, _ := strconv.ParseInt(kv["connected_clients"], 10, 64)
-	memBytes, _ := strconv.ParseInt(kv["used_memory"], 10, 64)
-	hits, _ := strconv.ParseInt(kv["keyspace_hits"], 10, 64)
-	misses, _ := strconv.ParseInt(kv["keyspace_misses"], 10, 64)
-
-	hitRate := 0.0
-	if hits+misses > 0 {
-		hitRate = float64(hits) / float64(hits+misses) * 100.0
-	}
-
-	return &RedisInfoResponse{
-		Version:          kv["redis_version"],
-		Role:             kv["role"],
-		UptimeSeconds:    uptime,
-		ConnectedClients: clients,
-		UsedMemoryBytes:  memBytes,
-		UsedMemoryHuman:  kv["used_memory_human"],
-		TotalKeys:        totalKeys,
-		KeyspaceHits:     hits,
-		KeyspaceMisses:   misses,
-		HitRatePercent:   hitRate,
-		AOFEnabled:       kv["aof_enabled"] == "1",
+	return &ExecTarget{
+		WorkloadID:   wl.ID,
+		WorkloadSlug: wl.Slug,
+		SpecID:       *wl.SpecID,
+		ContainerID:  instances[0].ContainerID,
+		Env:          envMap,
 	}, nil
-}
-
-// FlushRedis executes FLUSHALL on a running Redis workload and records an audit event.
-func (s *Service) FlushRedis(ctx context.Context, actorID, actorRole, workloadID string) error {
-	containerID, password, err := s.resolveRedisExecTarget(ctx, workloadID)
-	if err != nil {
-		return err
-	}
-	args := []string{"redis-cli", "--no-auth-warning"}
-	if password != "" {
-		args = append(args, "-a", password)
-	}
-	args = append(args, "FLUSHALL")
-
-	if _, err := s.rt.ExecInContainer(ctx, containerID, args); err != nil {
-		s.logger.Warn("redis FLUSHALL failed", "workload_id", workloadID, "error", err)
-		return apperror.ServiceUnavailable("redis_exec_failed", "failed to flush Redis")
-	}
-	s.recordAudit(ctx, audit.Event{
-		Action:     audit.ActionWorkloadUpdated,
-		Outcome:    audit.OutcomeSuccess,
-		ActorID:    actorID,
-		ActorRole:  actorRole,
-		TargetType: audit.TargetWorkload,
-		TargetID:   workloadID,
-		Metadata:   map[string]any{"redis_action": "flushall"},
-	})
-	return nil
-}
-
-func (s *Service) resolveRedisExecTarget(ctx context.Context, workloadID string) (containerID, password string, err error) {
-	if s.rt == nil || !s.rt.IsHealthy() {
-		return "", "", apperror.ServiceUnavailable("docker_unavailable", "Docker daemon is unreachable")
-	}
-	wl, err := s.repo.FindWorkloadByID(ctx, workloadID)
-	if errors.Is(err, ErrNotFound) {
-		return "", "", apperror.NotFound("workload_not_found", "workload not found")
-	}
-	if err != nil {
-		return "", "", apperror.Internal("failed to load workload")
-	}
-	if wl.SpecID == nil || *wl.SpecID != "redis" {
-		return "", "", apperror.BadRequest("not_redis", "Redis controls are only available for Redis workloads")
-	}
-	instances, err := s.repo.ListInstances(ctx, workloadID)
-	if err != nil || len(instances) == 0 {
-		return "", "", apperror.Conflict("no_running_instance", "Redis container is not running yet")
-	}
-	containerID = instances[0].ContainerID
-
-	if recs, err := s.repo.ListEnvVars(ctx, workloadID); err == nil {
-		for _, rec := range recs {
-			if rec.Key == "REDIS_PASSWORD" {
-				if v, decErr := s.cipher.Decrypt(rec.ValueEncrypted); decErr == nil {
-					password = v
-				}
-				break
-			}
-		}
-	}
-	return containerID, password, nil
-}
-
-func (s *Service) resolvePostgresExecTarget(ctx context.Context, workloadID string) (containerID, pgUser, pgDB string, err error) {
-	if s.rt == nil || !s.rt.IsHealthy() {
-		return "", "", "", apperror.ServiceUnavailable("docker_unavailable", "Docker daemon is unreachable")
-	}
-	wl, err := s.repo.FindWorkloadByID(ctx, workloadID)
-	if errors.Is(err, ErrNotFound) {
-		return "", "", "", apperror.NotFound("workload_not_found", "workload not found")
-	}
-	if err != nil {
-		return "", "", "", apperror.Internal("failed to load workload")
-	}
-	if wl.SpecID == nil || *wl.SpecID != "postgres" {
-		return "", "", "", apperror.BadRequest("not_postgres", "database management is only available for PostgreSQL workloads")
-	}
-
-	instances, err := s.repo.ListInstances(ctx, workloadID)
-	if err != nil || len(instances) == 0 {
-		return "", "", "", apperror.Conflict("no_running_instance", "PostgreSQL container is not running yet")
-	}
-	containerID = instances[0].ContainerID
-
-	pgUser = "postgres"
-	pgDB = "postgres"
-	if recs, err := s.repo.ListEnvVars(ctx, workloadID); err == nil {
-		for _, rec := range recs {
-			if rec.Key == "POSTGRES_USER" {
-				if v, decErr := s.cipher.Decrypt(rec.ValueEncrypted); decErr == nil && v != "" {
-					pgUser = v
-				}
-			}
-			if rec.Key == "POSTGRES_DB" {
-				if v, decErr := s.cipher.Decrypt(rec.ValueEncrypted); decErr == nil && v != "" {
-					pgDB = v
-				}
-			}
-		}
-	}
-	return containerID, pgUser, pgDB, nil
 }
 
 func (s *Service) SetEnvVars(ctx context.Context, actorID, actorRole, workloadID string, vars []EnvVarInput) error {

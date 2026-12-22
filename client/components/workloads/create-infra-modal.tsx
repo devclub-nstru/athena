@@ -12,7 +12,17 @@ import {
   useCreateWorkloadMutation,
   useInfraSpecsQuery,
 } from "@/lib/queries";
-import type { InfraSpec } from "@/lib/types";
+import type { InfraSpec, InfraVolumeSpec } from "@/lib/types";
+
+function isVolumeEnabled(
+  vol: InfraVolumeSpec,
+  envValues: Record<string, string>
+): boolean {
+  const cond = vol.enabled_when_env;
+  if (!cond || !cond.key) return true;
+  const val = (envValues[cond.key] ?? "").trim().toLowerCase();
+  return !cond.disable_values.some((d) => d.trim().toLowerCase() === val);
+}
 
 interface CreateInfraModalProps {
   open: boolean;
@@ -121,8 +131,9 @@ export function CreateInfraModal({
       ? Math.max(1, Number.parseInt(replicas, 10) || 1)
       : 1;
 
-    const aofDisabled =
-      activeSpec.id === "redis" && envValues["REDIS_AOF_ENABLED"] === "no";
+    const activeVolumes = (activeSpec.volumes ?? []).filter((v) =>
+      isVolumeEnabled(v, envValues)
+    );
 
     try {
       const created = await mutation.mutateAsync({
@@ -132,12 +143,10 @@ export function CreateInfraModal({
         image: activeSpec.image,
         desired_replicas: desiredReplicas,
         ports,
-        volumes: aofDisabled
-          ? []
-          : activeSpec.volumes?.map((v) => ({
-              name: v.name,
-              container_path: v.container_path,
-            })),
+        volumes: activeVolumes.map((v) => ({
+          name: v.name,
+          container_path: v.container_path,
+        })),
         env: activeSpec.env_fields.map((f) => ({
           key: f.key,
           value: envValues[f.key] ?? "",
@@ -298,17 +307,17 @@ export function CreateInfraModal({
                 </div>
               )}
 
-              {activeSpec.volumes &&
-                activeSpec.volumes.length > 0 &&
-                !(
-                  activeSpec.id === "redis" &&
-                  envValues["REDIS_AOF_ENABLED"] === "no"
-                ) && (
+              {(() => {
+                const visibleVolumes = (activeSpec.volumes ?? []).filter((v) =>
+                  isVolumeEnabled(v, envValues)
+                );
+                if (visibleVolumes.length === 0) return null;
+                return (
                   <div className="space-y-2">
                     <span className="block text-xs text-muted">
                       Persistent volumes
                     </span>
-                    {activeSpec.volumes.map((v) => (
+                    {visibleVolumes.map((v) => (
                       <div
                         key={v.name}
                         className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-background px-3 py-2 font-mono text-[11px]"
@@ -320,7 +329,8 @@ export function CreateInfraModal({
                       </div>
                     ))}
                   </div>
-                )}
+                );
+              })()}
 
               {activeSpec.supports_replicas && (
                 <div className="space-y-1.5">
@@ -380,26 +390,19 @@ export function CreateInfraModal({
                         )}
                       </div>
 
-                      {field.key === "REDIS_AOF_ENABLED" ? (
+                      {field.input_type === "select" &&
+                      field.options &&
+                      field.options.length > 0 ? (
                         <Select
-                          value={envValues[field.key] ?? "yes"}
+                          value={envValues[field.key] ?? field.default_value ?? ""}
                           onChange={(val) =>
                             setEnvValues((prev) => ({
                               ...prev,
                               [field.key]: val,
                             }))
                           }
-                          ariaLabel="Redis persistence mode"
-                          options={[
-                            {
-                              value: "yes",
-                              label: "Persistent AOF (mounts /data volume)",
-                            },
-                            {
-                              value: "no",
-                              label: "Ephemeral in-memory (no volume)",
-                            },
-                          ]}
+                          ariaLabel={field.label}
+                          options={field.options}
                         />
                       ) : (
                         <div className="relative flex items-center">

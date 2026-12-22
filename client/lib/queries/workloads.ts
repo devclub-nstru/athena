@@ -253,14 +253,15 @@ export function usePostgresDatabasesQuery(
   workloadId: string,
   enabled = true
 ) {
-  return useQuery<{ databases: string[] }>({
+  return useQuery<{ databases: string[]; protected_databases?: string[] }>({
     queryKey: ["workloads", workloadId, "databases"] as const,
     enabled: enabled && Boolean(workloadId),
     retry: false,
     queryFn: async () => {
-      const res = await api.get<{ databases: string[] }>(
-        `/api/workloads/${encodeURIComponent(workloadId)}/databases`
-      );
+      const res = await api.get<{
+        databases: string[];
+        protected_databases?: string[];
+      }>(`/api/workloads/${encodeURIComponent(workloadId)}/databases`);
       return res.data;
     },
   });

@@ -66,8 +66,9 @@ export function RedisCard({
     setTimeout(() => setCopiedKey(null), 1500);
   }
 
+  const containerPort = ports[0]?.container_port ?? 6379;
   const displayPw = password ?? "••••••••";
-  const internalURL = `redis://:${displayPw}@${workloadSlug}:6379`;
+  const internalURL = `redis://:${displayPw}@${workloadSlug}:${containerPort}`;
   const hostURL = hostPort ? `redis://:${displayPw}@localhost:${hostPort}` : null;
 
   return (
@@ -170,7 +171,7 @@ export function RedisCard({
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => void copyUrl("internal", workloadSlug, 6379)}
+                onClick={() => void copyUrl("internal", workloadSlug, containerPort)}
               >
                 {copiedKey === "internal" ? (
                   <Check className="h-3 w-3" aria-hidden="true" />

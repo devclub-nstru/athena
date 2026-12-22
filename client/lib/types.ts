@@ -246,6 +246,7 @@ export interface ProjectListResponse {
 export interface WorkloadVolumeMount {
   name: string;
   container_path: string;
+  docker_volume_name?: string;
 }
 
 export interface Workload {
@@ -389,20 +390,34 @@ export interface InfraPortSpec {
   label: string;
 }
 
+export interface InfraEnvOption {
+  value: string;
+  label: string;
+}
+
+export interface InfraEnvCondition {
+  key: string;
+  disable_values: string[];
+}
+
 export interface InfraEnvFieldSpec {
   key: string;
   label: string;
   description?: string;
   default_value?: string;
   placeholder?: string;
+  input_type?: "text" | "secret" | "select";
+  options?: InfraEnvOption[];
   required: boolean;
   is_secret: boolean;
+  requires_volume_reset?: boolean;
 }
 
 export interface InfraVolumeSpec {
   name: string;
   container_path: string;
   label: string;
+  enabled_when_env?: InfraEnvCondition;
 }
 
 export interface InfraSpec {

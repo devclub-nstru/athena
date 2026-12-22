@@ -51,6 +51,9 @@ export function DatabasesCard({
   }
 
   const databases = dbsQuery.data?.databases ?? [];
+  const protectedSet = new Set(
+    dbsQuery.data?.protected_databases ?? ["postgres"]
+  );
   const errorMessage =
     localError ??
     (createDB.error
@@ -93,7 +96,7 @@ export function DatabasesCard({
                 className="flex items-center justify-between gap-2 px-3 py-2 font-mono text-[11px]"
               >
                 <span className="text-foreground">{db}</span>
-                {canEdit && db !== "postgres" && (
+                {canEdit && !protectedSet.has(db) && (
                   <Button
                     variant="ghost"
                     size="sm"

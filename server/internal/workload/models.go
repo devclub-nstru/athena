@@ -44,8 +44,19 @@ type Project struct {
 
 // VolumeMount defines a named persistent Docker volume mounted into a container.
 type VolumeMount struct {
-	Name          string `json:"name"`
-	ContainerPath string `json:"container_path"`
+	Name             string `json:"name"`
+	ContainerPath    string `json:"container_path"`
+	DockerVolumeName string `json:"docker_volume_name,omitempty"`
+}
+
+// ExecTarget carries the resolved running container and decrypted environment
+// needed by engine-specific infraops modules without exposing workload internals.
+type ExecTarget struct {
+	WorkloadID   string
+	WorkloadSlug string
+	SpecID       string
+	ContainerID  string
+	Env          map[string]string
 }
 
 // Workload represents a service or infrastructure component managed by Athena.
