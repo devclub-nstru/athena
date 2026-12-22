@@ -7,14 +7,24 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // ErrNotFound is returned when a requested auth record does not exist.
 var ErrNotFound = errors.New("record not found")
 
+type dbtx interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
 // Repository defines persistence operations for users, sessions, and backup keys.
 type Repository interface {
+	// Transactions
+	WithTx(ctx context.Context, fn func(tx Repository) error) error
+
 	// Users
 	FindUserByID(ctx context.Context, id string) (*User, error)
 	FindUserByKaelSub(ctx context.Context, sub string) (*User, error)
@@ -51,14 +61,34 @@ type Repository interface {
 	TouchBackupKey(ctx context.Context, id string) error
 }
 
-// PostgresRepository implements Repository using pgxpool.Pool.
+// PostgresRepository implements Repository using pgxpool.Pool (or an active pgx.Tx).
 type PostgresRepository struct {
 	pool *pgxpool.Pool
+	q    dbtx
+	inTx bool
 }
 
 // NewPostgresRepository constructs a PostgreSQL-backed auth repository.
 func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
-	return &PostgresRepository{pool: pool}
+	return &PostgresRepository{pool: pool, q: pool}
+}
+
+// WithTx executes fn inside a single PostgreSQL transaction.
+func (r *PostgresRepository) WithTx(ctx context.Context, fn func(tx Repository) error) error {
+	if r.inTx {
+		return fn(r)
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	txRepo := &PostgresRepository{pool: r.pool, q: tx, inTx: true}
+	if err := fn(txRepo); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (r *PostgresRepository) FindUserByID(ctx context.Context, id string) (*User, error) {
@@ -67,7 +97,7 @@ func (r *PostgresRepository) FindUserByID(ctx context.Context, id string) (*User
 		FROM users
 		WHERE id = $1
 	`
-	return scanUser(r.pool.QueryRow(ctx, q, id))
+	return scanUser(r.q.QueryRow(ctx, q, id))
 }
 
 func (r *PostgresRepository) FindUserByKaelSub(ctx context.Context, sub string) (*User, error) {
@@ -76,7 +106,7 @@ func (r *PostgresRepository) FindUserByKaelSub(ctx context.Context, sub string) 
 		FROM users
 		WHERE kael_sub = $1
 	`
-	return scanUser(r.pool.QueryRow(ctx, q, sub))
+	return scanUser(r.q.QueryRow(ctx, q, sub))
 }
 
 func (r *PostgresRepository) FindUserByEmail(ctx context.Context, email string) (*User, error) {
@@ -85,7 +115,7 @@ func (r *PostgresRepository) FindUserByEmail(ctx context.Context, email string) 
 		FROM users
 		WHERE LOWER(email) = LOWER($1)
 	`
-	return scanUser(r.pool.QueryRow(ctx, q, strings.TrimSpace(email)))
+	return scanUser(r.q.QueryRow(ctx, q, strings.TrimSpace(email)))
 }
 
 func (r *PostgresRepository) CreateKaelUser(ctx context.Context, claims *KaelIDClaims) (*User, error) {
@@ -94,7 +124,7 @@ func (r *PostgresRepository) CreateKaelUser(ctx context.Context, claims *KaelIDC
 		VALUES ($1, LOWER($2), $3, $4, $5)
 		RETURNING id, kael_sub, email, email_verified, name, picture_url, role, is_active, created_at, updated_at
 	`
-	return scanUser(r.pool.QueryRow(ctx, q,
+	return scanUser(r.q.QueryRow(ctx, q,
 		claims.Subject,
 		strings.TrimSpace(claims.Email),
 		claims.EmailVerified,
@@ -109,13 +139,13 @@ func (r *PostgresRepository) CreateAdminUser(ctx context.Context, email, name st
 		VALUES (LOWER($1), FALSE, $2, 'admin', TRUE)
 		RETURNING id, kael_sub, email, email_verified, name, picture_url, role, is_active, created_at, updated_at
 	`
-	return scanUser(r.pool.QueryRow(ctx, q, strings.TrimSpace(email), strings.TrimSpace(name)))
+	return scanUser(r.q.QueryRow(ctx, q, strings.TrimSpace(email), strings.TrimSpace(name)))
 }
 
 func (r *PostgresRepository) CountActiveAdmins(ctx context.Context) (int, error) {
 	const q = `SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = TRUE`
 	var count int
-	if err := r.pool.QueryRow(ctx, q).Scan(&count); err != nil {
+	if err := r.q.QueryRow(ctx, q).Scan(&count); err != nil {
 		return 0, err
 	}
 	return count, nil
@@ -127,7 +157,7 @@ func (r *PostgresRepository) ListUsers(ctx context.Context) ([]User, error) {
 		FROM users
 		ORDER BY created_at ASC
 	`
-	rows, err := r.pool.Query(ctx, q)
+	rows, err := r.q.Query(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -151,7 +181,7 @@ func (r *PostgresRepository) UpdateUserRole(ctx context.Context, id string, role
 		WHERE id = $1
 		RETURNING id, kael_sub, email, email_verified, name, picture_url, role, is_active, created_at, updated_at
 	`
-	return scanUser(r.pool.QueryRow(ctx, q, id, string(role)))
+	return scanUser(r.q.QueryRow(ctx, q, id, string(role)))
 }
 
 func (r *PostgresRepository) UpdateUserActive(ctx context.Context, id string, isActive bool) (*User, error) {
@@ -161,7 +191,7 @@ func (r *PostgresRepository) UpdateUserActive(ctx context.Context, id string, is
 		WHERE id = $1
 		RETURNING id, kael_sub, email, email_verified, name, picture_url, role, is_active, created_at, updated_at
 	`
-	return scanUser(r.pool.QueryRow(ctx, q, id, isActive))
+	return scanUser(r.q.QueryRow(ctx, q, id, isActive))
 }
 
 func (r *PostgresRepository) LinkAndUpdateKaelUser(ctx context.Context, userID string, claims *KaelIDClaims) (*User, error) {
@@ -175,7 +205,7 @@ func (r *PostgresRepository) LinkAndUpdateKaelUser(ctx context.Context, userID s
 		WHERE id = $1
 		RETURNING id, kael_sub, email, email_verified, name, picture_url, role, is_active, created_at, updated_at
 	`
-	return scanUser(r.pool.QueryRow(ctx, q,
+	return scanUser(r.q.QueryRow(ctx, q,
 		userID,
 		claims.Subject,
 		strings.TrimSpace(claims.Email),
@@ -195,7 +225,7 @@ func (r *PostgresRepository) UpdateKaelUserProfile(ctx context.Context, userID s
 		WHERE id = $1
 		RETURNING id, kael_sub, email, email_verified, name, picture_url, role, is_active, created_at, updated_at
 	`
-	return scanUser(r.pool.QueryRow(ctx, q,
+	return scanUser(r.q.QueryRow(ctx, q,
 		userID,
 		strings.TrimSpace(claims.Email),
 		claims.EmailVerified,
@@ -216,7 +246,7 @@ func (r *PostgresRepository) CreateSession(ctx context.Context, s *Session) (*Se
 		          device_id, device_name, device_type, browser, os,
 		          ip_address, user_agent, expires_at, revoked_at, created_at, last_used_at
 	`
-	return scanSession(r.pool.QueryRow(ctx, q,
+	return scanSession(r.q.QueryRow(ctx, q,
 		s.UserID,
 		s.KaelSID,
 		s.RefreshTokenHash,
@@ -242,7 +272,7 @@ func (r *PostgresRepository) FindActiveSessionByID(ctx context.Context, id strin
 		  AND revoked_at IS NULL
 		  AND expires_at > NOW()
 	`
-	return scanSession(r.pool.QueryRow(ctx, q, id))
+	return scanSession(r.q.QueryRow(ctx, q, id))
 }
 
 func (r *PostgresRepository) ListActiveSessionsByUser(ctx context.Context, userID string) ([]Session, error) {
@@ -256,7 +286,7 @@ func (r *PostgresRepository) ListActiveSessionsByUser(ctx context.Context, userI
 		  AND expires_at > NOW()
 		ORDER BY last_used_at DESC
 	`
-	rows, err := r.pool.Query(ctx, q, userID)
+	rows, err := r.q.Query(ctx, q, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -279,7 +309,7 @@ func (r *PostgresRepository) RevokeSessionByIDAndUser(ctx context.Context, sessi
 		SET revoked_at = NOW()
 		WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
 	`
-	tag, err := r.pool.Exec(ctx, q, sessionID, userID)
+	tag, err := r.q.Exec(ctx, q, sessionID, userID)
 	if err != nil {
 		return err
 	}
@@ -296,7 +326,7 @@ func (r *PostgresRepository) RevokeAllSessionsByUser(ctx context.Context, userID
 			SET revoked_at = NOW()
 			WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL AND expires_at > NOW()
 		`
-		tag, err := r.pool.Exec(ctx, q, userID, keepSessionID)
+		tag, err := r.q.Exec(ctx, q, userID, keepSessionID)
 		if err != nil {
 			return 0, err
 		}
@@ -307,7 +337,7 @@ func (r *PostgresRepository) RevokeAllSessionsByUser(ctx context.Context, userID
 		SET revoked_at = NOW()
 		WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > NOW()
 	`
-	tag, err := r.pool.Exec(ctx, q, userID)
+	tag, err := r.q.Exec(ctx, q, userID)
 	if err != nil {
 		return 0, err
 	}
@@ -321,7 +351,7 @@ func (r *PostgresRepository) DeleteExpiredAndRevokedSessions(ctx context.Context
 		WHERE (revoked_at IS NOT NULL AND revoked_at < $1)
 		   OR expires_at < $1
 	`
-	tag, err := r.pool.Exec(ctx, q, cutoff)
+	tag, err := r.q.Exec(ctx, q, cutoff)
 	if err != nil {
 		return 0, err
 	}
@@ -337,7 +367,7 @@ func (r *PostgresRepository) RotateSessionRefreshToken(ctx context.Context, sess
 		WHERE id = $1
 		  AND revoked_at IS NULL
 	`
-	tag, err := r.pool.Exec(ctx, q, sessionID, newHash, expiresAt)
+	tag, err := r.q.Exec(ctx, q, sessionID, newHash, expiresAt)
 	if err != nil {
 		return err
 	}
@@ -353,7 +383,7 @@ func (r *PostgresRepository) RevokeSession(ctx context.Context, id string) error
 		SET revoked_at = NOW()
 		WHERE id = $1 AND revoked_at IS NULL
 	`
-	_, err := r.pool.Exec(ctx, q, id)
+	_, err := r.q.Exec(ctx, q, id)
 	return err
 }
 
@@ -363,7 +393,7 @@ func (r *PostgresRepository) RevokeSessionsByUserID(ctx context.Context, userID 
 		SET revoked_at = NOW()
 		WHERE user_id = $1 AND revoked_at IS NULL
 	`
-	_, err := r.pool.Exec(ctx, q, userID)
+	_, err := r.q.Exec(ctx, q, userID)
 	return err
 }
 
@@ -373,7 +403,7 @@ func (r *PostgresRepository) RevokeSessionsByKaelSID(ctx context.Context, kaelSI
 		SET revoked_at = NOW()
 		WHERE kael_sid = $1 AND revoked_at IS NULL
 	`
-	_, err := r.pool.Exec(ctx, q, kaelSID)
+	_, err := r.q.Exec(ctx, q, kaelSID)
 	return err
 }
 
@@ -384,13 +414,13 @@ func (r *PostgresRepository) RevokeSessionsByKaelSub(ctx context.Context, kaelSu
 		WHERE revoked_at IS NULL
 		  AND user_id = (SELECT id FROM users WHERE kael_sub = $1)
 	`
-	_, err := r.pool.Exec(ctx, q, kaelSub)
+	_, err := r.q.Exec(ctx, q, kaelSub)
 	return err
 }
 
 func (r *PostgresRepository) TouchSession(ctx context.Context, id string) error {
 	const q = `UPDATE sessions SET last_used_at = NOW() WHERE id = $1`
-	_, err := r.pool.Exec(ctx, q, id)
+	_, err := r.q.Exec(ctx, q, id)
 	return err
 }
 
@@ -400,7 +430,7 @@ func (r *PostgresRepository) CreateBackupKey(ctx context.Context, k *BackupKey) 
 		VALUES ($1, $2, $3, $4, $5)
 		RETURNING id, user_id, name, key_id, fingerprint, expires_at, revoked_at, last_used_at, created_at
 	`
-	return scanBackupKey(r.pool.QueryRow(ctx, q,
+	return scanBackupKey(r.q.QueryRow(ctx, q,
 		k.UserID,
 		k.Name,
 		k.KeyID,
@@ -418,7 +448,7 @@ func (r *PostgresRepository) CountActiveBackupKeysByUser(ctx context.Context, us
 		  AND (expires_at IS NULL OR expires_at > NOW())
 	`
 	var count int
-	if err := r.pool.QueryRow(ctx, q, userID).Scan(&count); err != nil {
+	if err := r.q.QueryRow(ctx, q, userID).Scan(&count); err != nil {
 		return 0, err
 	}
 	return count, nil
@@ -432,7 +462,7 @@ func (r *PostgresRepository) FindActiveBackupKeyByKeyID(ctx context.Context, key
 		  AND revoked_at IS NULL
 		  AND (expires_at IS NULL OR expires_at > NOW())
 	`
-	return scanBackupKey(r.pool.QueryRow(ctx, q, keyID))
+	return scanBackupKey(r.q.QueryRow(ctx, q, keyID))
 }
 
 func (r *PostgresRepository) ListBackupKeysByUser(ctx context.Context, userID string) ([]BackupKey, error) {
@@ -442,7 +472,7 @@ func (r *PostgresRepository) ListBackupKeysByUser(ctx context.Context, userID st
 		WHERE user_id = $1
 		ORDER BY created_at DESC
 	`
-	rows, err := r.pool.Query(ctx, q, userID)
+	rows, err := r.q.Query(ctx, q, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -465,7 +495,7 @@ func (r *PostgresRepository) RevokeBackupKey(ctx context.Context, id, userID str
 		SET revoked_at = NOW()
 		WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
 	`
-	tag, err := r.pool.Exec(ctx, q, id, userID)
+	tag, err := r.q.Exec(ctx, q, id, userID)
 	if err != nil {
 		return err
 	}
@@ -477,7 +507,7 @@ func (r *PostgresRepository) RevokeBackupKey(ctx context.Context, id, userID str
 
 func (r *PostgresRepository) TouchBackupKey(ctx context.Context, id string) error {
 	const q = `UPDATE backup_keys SET last_used_at = NOW() WHERE id = $1`
-	_, err := r.pool.Exec(ctx, q, id)
+	_, err := r.q.Exec(ctx, q, id)
 	return err
 }
 

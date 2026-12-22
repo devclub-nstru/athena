@@ -11,8 +11,14 @@ import (
 	"github.com/devclub-nstru/athena/internal/audit"
 	"github.com/devclub-nstru/athena/internal/crypto"
 	"github.com/devclub-nstru/athena/internal/infraspec"
-	"github.com/devclub-nstru/athena/internal/runtime"
 )
+
+// LogRuntime is the narrow runtime seam workload needs for health checks and log streaming.
+type LogRuntime interface {
+	IsHealthy() bool
+	GetContainerLogs(ctx context.Context, containerID string, tail int) (string, error)
+	StreamContainerLogs(ctx context.Context, containerID string, tail int) (io.ReadCloser, error)
+}
 
 // LifecycleCoordinator serializes destructive container/volume mutations with
 // the background reconciler so scheduler remains the sole Docker mutator.
@@ -28,7 +34,7 @@ type Service struct {
 	repo        Repository
 	cipher      *crypto.Cipher
 	audit       *audit.Service
-	rt          runtime.Runtime
+	rt          LogRuntime
 	logger      *slog.Logger
 	coordinator LifecycleCoordinator
 }
@@ -47,7 +53,7 @@ func NewService(repo Repository, cipher *crypto.Cipher, auditSvc *audit.Service,
 }
 
 // SetRuntime attaches the container runtime for live log streaming and exec checks.
-func (s *Service) SetRuntime(rt runtime.Runtime) {
+func (s *Service) SetRuntime(rt LogRuntime) {
 	s.rt = rt
 }
 
@@ -196,6 +202,9 @@ func (s *Service) DeleteProject(ctx context.Context, actorID, actorRole, id stri
 func (s *Service) SetProjectInfra(ctx context.Context, projectID string, req AttachInfraRequest) error {
 	if _, err := s.repo.FindProjectByID(ctx, projectID); errors.Is(err, ErrNotFound) {
 		return apperror.NotFound("project_not_found", "project not found")
+	} else if err != nil {
+		s.logger.Error("load project failed", "project_id", projectID, "error", err)
+		return apperror.Internal("failed to load project")
 	}
 	w, err := s.repo.FindWorkloadByID(ctx, req.WorkloadID)
 	if errors.Is(err, ErrNotFound) {
@@ -208,9 +217,19 @@ func (s *Service) SetProjectInfra(ctx context.Context, projectID string, req Att
 		return apperror.BadRequest("not_infra_workload", "only infra workloads can be attached as shared infra")
 	}
 	if req.Detach {
-		return s.repo.DetachSharedInfra(ctx, projectID, req.WorkloadID)
+		if err := s.repo.DetachSharedInfra(ctx, projectID, req.WorkloadID); err != nil {
+			s.logger.Error("detach shared infra failed", "project_id", projectID, "workload_id", req.WorkloadID, "error", err)
+			return apperror.Internal("failed to detach shared infra")
+		}
+		return nil
 	}
-	return s.repo.AttachSharedInfra(ctx, projectID, req.WorkloadID)
+	if err := s.repo.AttachSharedInfra(ctx, projectID, req.WorkloadID); errors.Is(err, ErrForeignKey) {
+		return apperror.BadRequest("invalid_reference", "project or infra workload does not exist")
+	} else if err != nil {
+		s.logger.Error("attach shared infra failed", "project_id", projectID, "workload_id", req.WorkloadID, "error", err)
+		return apperror.Internal("failed to attach shared infra")
+	}
+	return nil
 }
 
 // --- Workloads ---
@@ -273,40 +292,59 @@ func (s *Service) CreateWorkload(ctx context.Context, actorID, actorRole string,
 		}
 	}
 
-	w, err := s.repo.CreateWorkload(ctx, &Workload{
-		ProjectID:       req.ProjectID,
-		SpecID:          req.SpecID,
-		Kind:            req.Kind,
-		Name:            name,
-		Slug:            slug,
-		Image:           image,
-		DesiredReplicas: req.DesiredReplicas,
-		Status:          StatusPending,
-		Volumes:         volumes,
-		CreatedBy:       createdBy,
-	})
-	if errors.Is(err, ErrConflict) {
-		return nil, apperror.Conflict("workload_conflict", "a workload with this slug already exists or project_id is invalid")
-	}
+	// Validate and encrypt env vars upfront before opening a DB transaction.
+	envRecords, err := s.prepareEnvRecords(req.Env)
 	if err != nil {
-		s.logger.Error("create workload failed", "error", err)
-		return nil, apperror.Internal("failed to create workload")
+		return nil, err
 	}
 
-	if len(ports) > 0 {
-		if err := s.repo.ReplacePorts(ctx, w.ID, ports); err != nil {
-			return nil, apperror.Internal("failed to save workload ports")
+	var w *Workload
+	if err := s.repo.WithTx(ctx, func(tx Repository) error {
+		created, err := tx.CreateWorkload(ctx, &Workload{
+			ProjectID:       req.ProjectID,
+			SpecID:          req.SpecID,
+			Kind:            req.Kind,
+			Name:            name,
+			Slug:            slug,
+			Image:           image,
+			DesiredReplicas: req.DesiredReplicas,
+			Status:          StatusPending,
+			Volumes:         volumes,
+			CreatedBy:       createdBy,
+		})
+		if errors.Is(err, ErrConflict) {
+			return apperror.Conflict("workload_conflict", "a workload with this slug already exists")
 		}
-	}
-	if len(req.Env) > 0 {
-		if err := s.upsertEnv(ctx, w.ID, req.Env); err != nil {
-			return nil, err
+		if errors.Is(err, ErrForeignKey) {
+			return apperror.BadRequest("invalid_project", "referenced project_id does not exist")
 		}
-	}
-	if len(req.DependsOn) > 0 {
-		if err := s.setDependencies(ctx, w.ID, req.DependsOn); err != nil {
-			return nil, err
+		if err != nil {
+			s.logger.Error("create workload failed", "error", err)
+			return apperror.Internal("failed to create workload")
 		}
+		w = created
+
+		if len(ports) > 0 {
+			if err := tx.ReplacePorts(ctx, w.ID, ports); err != nil {
+				return apperror.Internal("failed to save workload ports")
+			}
+		}
+		if len(envRecords) > 0 {
+			for i := range envRecords {
+				envRecords[i].WorkloadID = w.ID
+			}
+			if err := tx.UpsertEnvVars(ctx, w.ID, envRecords); err != nil {
+				return apperror.Internal("failed to save environment variables")
+			}
+		}
+		if len(req.DependsOn) > 0 {
+			if err := setDependenciesWithRepo(ctx, tx, w.ID, req.DependsOn); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	s.recordAudit(ctx, audit.Event{
@@ -326,7 +364,12 @@ func (s *Service) ListWorkloads(ctx context.Context, projectID string, kind Kind
 	if kind != "" && !kind.IsValid() {
 		return nil, apperror.BadRequest("invalid_kind", "kind must be service or infra")
 	}
-	return s.repo.ListWorkloads(ctx, projectID, kind)
+	out, err := s.repo.ListWorkloads(ctx, projectID, kind)
+	if err != nil {
+		s.logger.Error("list workloads failed", "error", err)
+		return nil, apperror.Internal("failed to list workloads")
+	}
+	return out, nil
 }
 
 func (s *Service) GetWorkloadDetail(ctx context.Context, id string) (*WorkloadDetailResponse, error) {
@@ -383,28 +426,42 @@ func (s *Service) UpdateWorkload(ctx context.Context, actorID, actorRole, id str
 	if req.DesiredReplicas != nil && *req.DesiredReplicas < 0 {
 		return nil, apperror.BadRequest("invalid_replicas", "desired_replicas must be >= 0")
 	}
-	if _, err := s.repo.UpdateWorkload(ctx, id, req.Name, req.Image, req.DesiredReplicas); errors.Is(err, ErrNotFound) {
-		return nil, apperror.NotFound("workload_not_found", "workload not found")
-	} else if err != nil {
-		return nil, apperror.Internal("failed to update workload")
-	}
+	var ports []Port
 	if req.Ports != nil {
-		ports, err := normalizePorts(req.Ports)
+		var err error
+		ports, err = normalizePorts(req.Ports)
 		if err != nil {
 			return nil, err
-		}
-		if err := s.repo.ReplacePorts(ctx, id, ports); err != nil {
-			return nil, apperror.Internal("failed to update ports")
 		}
 	}
+	var vols []VolumeMount
 	if req.Volumes != nil {
-		vols, err := normalizeVolumes(req.Volumes)
+		var err error
+		vols, err = normalizeVolumes(req.Volumes)
 		if err != nil {
 			return nil, err
 		}
-		if err := s.repo.UpdateWorkloadVolumes(ctx, id, vols); err != nil {
-			return nil, apperror.Internal("failed to update volumes")
+	}
+
+	if err := s.repo.WithTx(ctx, func(tx Repository) error {
+		if _, err := tx.UpdateWorkload(ctx, id, req.Name, req.Image, req.DesiredReplicas); errors.Is(err, ErrNotFound) {
+			return apperror.NotFound("workload_not_found", "workload not found")
+		} else if err != nil {
+			return apperror.Internal("failed to update workload")
 		}
+		if req.Ports != nil {
+			if err := tx.ReplacePorts(ctx, id, ports); err != nil {
+				return apperror.Internal("failed to update ports")
+			}
+		}
+		if req.Volumes != nil {
+			if err := tx.UpdateWorkloadVolumes(ctx, id, vols); err != nil {
+				return apperror.Internal("failed to update volumes")
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	s.recordAudit(ctx, audit.Event{
 		Action:     audit.ActionWorkloadUpdated,
@@ -559,6 +616,9 @@ func (s *Service) ResolveExecTarget(ctx context.Context, workloadID, expectedSpe
 func (s *Service) SetEnvVars(ctx context.Context, actorID, actorRole, workloadID string, vars []EnvVarInput) error {
 	if _, err := s.repo.FindWorkloadByID(ctx, workloadID); errors.Is(err, ErrNotFound) {
 		return apperror.NotFound("workload_not_found", "workload not found")
+	} else if err != nil {
+		s.logger.Error("load workload failed", "workload_id", workloadID, "error", err)
+		return apperror.Internal("failed to load workload")
 	}
 	if err := s.upsertEnv(ctx, workloadID, vars); err != nil {
 		return err
@@ -645,6 +705,9 @@ func (s *Service) DecryptAllEnv(ctx context.Context, workloadID string) ([]strin
 func (s *Service) SetDependencies(ctx context.Context, actorID, actorRole, workloadID string, dependsOn []string) error {
 	if _, err := s.repo.FindWorkloadByID(ctx, workloadID); errors.Is(err, ErrNotFound) {
 		return apperror.NotFound("workload_not_found", "workload not found")
+	} else if err != nil {
+		s.logger.Error("load workload failed", "workload_id", workloadID, "error", err)
+		return apperror.Internal("failed to load workload")
 	}
 	if err := s.setDependencies(ctx, workloadID, dependsOn); err != nil {
 		return err
@@ -665,6 +728,9 @@ func (s *Service) SetDependencies(ctx context.Context, actorID, actorRole, workl
 func (s *Service) GetDependencyGraph(ctx context.Context, workloadID string) (*DependencyGraphResponse, error) {
 	if _, err := s.repo.FindWorkloadByID(ctx, workloadID); errors.Is(err, ErrNotFound) {
 		return nil, apperror.NotFound("workload_not_found", "workload not found")
+	} else if err != nil {
+		s.logger.Error("load workload failed", "workload_id", workloadID, "error", err)
+		return nil, apperror.Internal("failed to load workload")
 	}
 	deps, err := s.repo.ListDependencyWorkloads(ctx, workloadID)
 	if err != nil {
@@ -684,8 +750,16 @@ func (s *Service) GetDependencyGraph(ctx context.Context, workloadID string) (*D
 func (s *Service) ListInstances(ctx context.Context, workloadID string) ([]Instance, error) {
 	if _, err := s.repo.FindWorkloadByID(ctx, workloadID); errors.Is(err, ErrNotFound) {
 		return nil, apperror.NotFound("workload_not_found", "workload not found")
+	} else if err != nil {
+		s.logger.Error("load workload failed", "workload_id", workloadID, "error", err)
+		return nil, apperror.Internal("failed to load workload")
 	}
-	return s.repo.ListInstances(ctx, workloadID)
+	out, err := s.repo.ListInstances(ctx, workloadID)
+	if err != nil {
+		s.logger.Error("list instances failed", "workload_id", workloadID, "error", err)
+		return nil, apperror.Internal("failed to load workload instances")
+	}
+	return out, nil
 }
 
 // GetLogs fetches recent Docker container stdout/stderr for a workload replica.
@@ -751,24 +825,34 @@ func (s *Service) OpenLogStream(ctx context.Context, workloadID string, replicaI
 	return stream, target.ContainerID, nil
 }
 
-func (s *Service) upsertEnv(ctx context.Context, workloadID string, vars []EnvVarInput) error {
+func (s *Service) prepareEnvRecords(vars []EnvVarInput) ([]EnvVarRecord, error) {
 	records := make([]EnvVarRecord, 0, len(vars))
 	for _, v := range vars {
 		key := strings.TrimSpace(v.Key)
 		if key == "" {
-			return apperror.BadRequest("invalid_env_key", "environment variable key must not be empty")
+			return nil, apperror.BadRequest("invalid_env_key", "environment variable key must not be empty")
 		}
 		enc, err := s.cipher.Encrypt(v.Value)
 		if err != nil {
 			s.logger.Error("encrypt env var failed", "key", key, "error", err)
-			return apperror.Internal("failed to encrypt environment variable")
+			return nil, apperror.Internal("failed to encrypt environment variable")
 		}
 		records = append(records, EnvVarRecord{
-			WorkloadID:     workloadID,
 			Key:            key,
 			ValueEncrypted: enc,
 			IsSecret:       v.IsSecret,
 		})
+	}
+	return records, nil
+}
+
+func (s *Service) upsertEnv(ctx context.Context, workloadID string, vars []EnvVarInput) error {
+	records, err := s.prepareEnvRecords(vars)
+	if err != nil {
+		return err
+	}
+	for i := range records {
+		records[i].WorkloadID = workloadID
 	}
 	if err := s.repo.UpsertEnvVars(ctx, workloadID, records); err != nil {
 		return apperror.Internal("failed to save environment variables")
@@ -777,14 +861,18 @@ func (s *Service) upsertEnv(ctx context.Context, workloadID string, vars []EnvVa
 }
 
 func (s *Service) setDependencies(ctx context.Context, workloadID string, dependsOn []string) error {
-	edges, err := s.repo.ListDependencyEdges(ctx)
+	return setDependenciesWithRepo(ctx, s.repo, workloadID, dependsOn)
+}
+
+func setDependenciesWithRepo(ctx context.Context, repo Repository, workloadID string, dependsOn []string) error {
+	edges, err := repo.ListDependencyEdges(ctx)
 	if err != nil {
 		return apperror.Internal("failed to inspect dependency graph")
 	}
 	if WouldCreateCycle(edges, workloadID, dependsOn) {
 		return apperror.Conflict("dependency_cycle", "adding these dependencies would create a cycle")
 	}
-	if err := s.repo.ReplaceDependencies(ctx, workloadID, dependsOn); errors.Is(err, ErrConflict) {
+	if err := repo.ReplaceDependencies(ctx, workloadID, dependsOn); errors.Is(err, ErrForeignKey) || errors.Is(err, ErrConflict) {
 		return apperror.BadRequest("invalid_dependency", "one or more dependency workload IDs do not exist")
 	} else if err != nil {
 		return apperror.Internal("failed to update dependencies")

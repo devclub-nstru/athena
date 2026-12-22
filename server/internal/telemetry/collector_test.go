@@ -9,7 +9,6 @@ import (
 )
 
 type fakeTelemetryRuntime struct {
-	runtime.Runtime
 	healthy    bool
 	containers []runtime.ContainerInfo
 	stats      map[string]*runtime.ContainerStats

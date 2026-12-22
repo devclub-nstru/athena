@@ -29,6 +29,10 @@ func newFakeRepo() *fakeRepo {
 	}
 }
 
+func (f *fakeRepo) WithTx(_ context.Context, fn func(tx Repository) error) error {
+	return fn(f)
+}
+
 func (f *fakeRepo) FindUserByID(_ context.Context, id string) (*User, error) {
 	u, ok := f.users[id]
 	if !ok {

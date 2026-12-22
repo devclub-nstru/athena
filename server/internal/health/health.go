@@ -46,7 +46,11 @@ func Handler(app *application.App) http.HandlerFunc {
 		}
 		statusCode := http.StatusOK
 
-		if err := app.DB.Ping(ctx); err != nil {
+		if app.DB == nil {
+			resp.Status = "degraded"
+			resp.Database = "down"
+			statusCode = http.StatusServiceUnavailable
+		} else if err := app.DB.Ping(ctx); err != nil {
 			app.Logger.Error("health check database ping failed", "error", err)
 			resp.Status = "degraded"
 			resp.Database = "down"

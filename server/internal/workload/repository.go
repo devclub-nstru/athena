@@ -13,13 +13,23 @@ import (
 )
 
 var (
-	ErrNotFound = errors.New("record not found")
-	ErrConflict = errors.New("record conflict")
+	ErrNotFound   = errors.New("record not found")
+	ErrConflict   = errors.New("record conflict")
+	ErrForeignKey = errors.New("foreign key violation")
 )
+
+type dbtx interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
 
 // Repository defines persistence operations for projects, workloads, ports,
 // encrypted env vars, dependencies, and observed container instances.
 type Repository interface {
+	// Transactions
+	WithTx(ctx context.Context, fn func(tx Repository) error) error
+
 	// Projects
 	CreateProject(ctx context.Context, p *Project) (*Project, error)
 	FindProjectByID(ctx context.Context, id string) (*Project, error)
@@ -62,14 +72,50 @@ type Repository interface {
 	ListInstances(ctx context.Context, workloadID string) ([]Instance, error)
 }
 
-// PostgresRepository implements Repository using pgxpool.Pool.
+// PostgresRepository implements Repository using pgxpool.Pool (or an active pgx.Tx).
 type PostgresRepository struct {
 	pool *pgxpool.Pool
+	q    dbtx
+	inTx bool
 }
 
 // NewPostgresRepository constructs a PostgreSQL-backed workload repository.
 func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
-	return &PostgresRepository{pool: pool}
+	return &PostgresRepository{pool: pool, q: pool}
+}
+
+// WithTx executes fn inside a single PostgreSQL transaction. If already inside
+// a transaction, fn runs directly on the existing transaction.
+func (r *PostgresRepository) WithTx(ctx context.Context, fn func(tx Repository) error) error {
+	if r.inTx {
+		return fn(r)
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	txRepo := &PostgresRepository{pool: r.pool, q: tx, inTx: true}
+	if err := fn(txRepo); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (r *PostgresRepository) execInTx(ctx context.Context, fn func(q dbtx) error) error {
+	if r.inTx {
+		return fn(r.q)
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (r *PostgresRepository) CreateProject(ctx context.Context, p *Project) (*Project, error) {
@@ -78,7 +124,7 @@ func (r *PostgresRepository) CreateProject(ctx context.Context, p *Project) (*Pr
 		VALUES ($1, $2, $3, $4)
 		RETURNING id, name, slug, description, created_by, created_at, updated_at
 	`
-	return scanProject(r.pool.QueryRow(ctx, q, p.Name, p.Slug, p.Description, p.CreatedBy))
+	return scanProject(r.q.QueryRow(ctx, q, p.Name, p.Slug, p.Description, p.CreatedBy))
 }
 
 func (r *PostgresRepository) FindProjectByID(ctx context.Context, id string) (*Project, error) {
@@ -86,7 +132,7 @@ func (r *PostgresRepository) FindProjectByID(ctx context.Context, id string) (*P
 		SELECT id, name, slug, description, created_by, created_at, updated_at
 		FROM projects WHERE id = $1
 	`
-	return scanProject(r.pool.QueryRow(ctx, q, id))
+	return scanProject(r.q.QueryRow(ctx, q, id))
 }
 
 func (r *PostgresRepository) ListProjects(ctx context.Context) ([]Project, error) {
@@ -94,7 +140,7 @@ func (r *PostgresRepository) ListProjects(ctx context.Context) ([]Project, error
 		SELECT id, name, slug, description, created_by, created_at, updated_at
 		FROM projects ORDER BY created_at DESC
 	`
-	rows, err := r.pool.Query(ctx, q)
+	rows, err := r.q.Query(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -119,11 +165,11 @@ func (r *PostgresRepository) UpdateProject(ctx context.Context, id string, name,
 		WHERE id = $1
 		RETURNING id, name, slug, description, created_by, created_at, updated_at
 	`
-	return scanProject(r.pool.QueryRow(ctx, q, id, name, desc))
+	return scanProject(r.q.QueryRow(ctx, q, id, name, desc))
 }
 
 func (r *PostgresRepository) DeleteProject(ctx context.Context, id string) error {
-	tag, err := r.pool.Exec(ctx, `DELETE FROM projects WHERE id = $1`, id)
+	tag, err := r.q.Exec(ctx, `DELETE FROM projects WHERE id = $1`, id)
 	if err != nil {
 		return err
 	}
@@ -139,12 +185,12 @@ func (r *PostgresRepository) AttachSharedInfra(ctx context.Context, projectID, w
 		VALUES ($1, $2)
 		ON CONFLICT DO NOTHING
 	`
-	_, err := r.pool.Exec(ctx, q, projectID, workloadID)
+	_, err := r.q.Exec(ctx, q, projectID, workloadID)
 	return mapPgErr(err)
 }
 
 func (r *PostgresRepository) DetachSharedInfra(ctx context.Context, projectID, workloadID string) error {
-	_, err := r.pool.Exec(ctx, `DELETE FROM project_infra WHERE project_id = $1 AND workload_id = $2`, projectID, workloadID)
+	_, err := r.q.Exec(ctx, `DELETE FROM project_infra WHERE project_id = $1 AND workload_id = $2`, projectID, workloadID)
 	return err
 }
 
@@ -169,7 +215,7 @@ func (r *PostgresRepository) CreateWorkload(ctx context.Context, w *Workload) (*
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		RETURNING id, project_id, spec_id, kind, name, slug, image, desired_replicas, status, last_error, volumes, created_by, created_at, updated_at
 	`
-	return scanWorkload(r.pool.QueryRow(ctx, q,
+	return scanWorkload(r.q.QueryRow(ctx, q,
 		w.ProjectID, w.SpecID, string(w.Kind), w.Name, w.Slug, w.Image, w.DesiredReplicas, string(w.Status), volsJSON, w.CreatedBy,
 	))
 }
@@ -179,7 +225,7 @@ func (r *PostgresRepository) FindWorkloadByID(ctx context.Context, id string) (*
 		SELECT id, project_id, spec_id, kind, name, slug, image, desired_replicas, status, last_error, volumes, created_by, created_at, updated_at
 		FROM workloads WHERE id = $1
 	`
-	return scanWorkload(r.pool.QueryRow(ctx, q, id))
+	return scanWorkload(r.q.QueryRow(ctx, q, id))
 }
 
 func (r *PostgresRepository) ListWorkloads(ctx context.Context, projectID string, kind Kind) ([]Workload, error) {
@@ -216,7 +262,7 @@ func (r *PostgresRepository) UpdateWorkload(ctx context.Context, id string, name
 		WHERE id = $1
 		RETURNING id, project_id, spec_id, kind, name, slug, image, desired_replicas, status, last_error, volumes, created_by, created_at, updated_at
 	`
-	return scanWorkload(r.pool.QueryRow(ctx, q, id, name, image, desiredReplicas))
+	return scanWorkload(r.q.QueryRow(ctx, q, id, name, image, desiredReplicas))
 }
 
 func (r *PostgresRepository) UpdateWorkloadVolumes(ctx context.Context, id string, volumes []VolumeMount) error {
@@ -224,7 +270,7 @@ func (r *PostgresRepository) UpdateWorkloadVolumes(ctx context.Context, id strin
 	if volumes == nil {
 		volsJSON = []byte("[]")
 	}
-	tag, err := r.pool.Exec(ctx, `UPDATE workloads SET volumes = $2 WHERE id = $1`, id, volsJSON)
+	tag, err := r.q.Exec(ctx, `UPDATE workloads SET volumes = $2 WHERE id = $1`, id, volsJSON)
 	if err != nil {
 		return err
 	}
@@ -235,7 +281,7 @@ func (r *PostgresRepository) UpdateWorkloadVolumes(ctx context.Context, id strin
 }
 
 func (r *PostgresRepository) UpdateWorkloadStatus(ctx context.Context, id string, status Status, lastError string) error {
-	_, err := r.pool.Exec(ctx,
+	_, err := r.q.Exec(ctx,
 		`UPDATE workloads SET status = $2, last_error = $3 WHERE id = $1`,
 		id, string(status), lastError,
 	)
@@ -243,7 +289,7 @@ func (r *PostgresRepository) UpdateWorkloadStatus(ctx context.Context, id string
 }
 
 func (r *PostgresRepository) DeleteWorkload(ctx context.Context, id string) error {
-	tag, err := r.pool.Exec(ctx, `DELETE FROM workloads WHERE id = $1`, id)
+	tag, err := r.q.Exec(ctx, `DELETE FROM workloads WHERE id = $1`, id)
 	if err != nil {
 		return err
 	}
@@ -254,32 +300,28 @@ func (r *PostgresRepository) DeleteWorkload(ctx context.Context, id string) erro
 }
 
 func (r *PostgresRepository) ReplacePorts(ctx context.Context, workloadID string, ports []Port) error {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if _, err := tx.Exec(ctx, `DELETE FROM workload_ports WHERE workload_id = $1`, workloadID); err != nil {
-		return err
-	}
-	for _, p := range ports {
-		proto := p.Protocol
-		if proto == "" {
-			proto = "tcp"
-		}
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO workload_ports (workload_id, container_port, host_port, protocol) VALUES ($1, $2, $3, $4)`,
-			workloadID, p.ContainerPort, p.HostPort, proto,
-		); err != nil {
+	return r.execInTx(ctx, func(q dbtx) error {
+		if _, err := q.Exec(ctx, `DELETE FROM workload_ports WHERE workload_id = $1`, workloadID); err != nil {
 			return err
 		}
-	}
-	return tx.Commit(ctx)
+		for _, p := range ports {
+			proto := p.Protocol
+			if proto == "" {
+				proto = "tcp"
+			}
+			if _, err := q.Exec(ctx,
+				`INSERT INTO workload_ports (workload_id, container_port, host_port, protocol) VALUES ($1, $2, $3, $4)`,
+				workloadID, p.ContainerPort, p.HostPort, proto,
+			); err != nil {
+				return mapPgErr(err)
+			}
+		}
+		return nil
+	})
 }
 
 func (r *PostgresRepository) ListPorts(ctx context.Context, workloadID string) ([]Port, error) {
-	rows, err := r.pool.Query(ctx,
+	rows, err := r.q.Query(ctx,
 		`SELECT id, workload_id, container_port, host_port, protocol FROM workload_ports WHERE workload_id = $1 ORDER BY container_port ASC`,
 		workloadID,
 	)
@@ -300,25 +342,21 @@ func (r *PostgresRepository) ListPorts(ctx context.Context, workloadID string) (
 }
 
 func (r *PostgresRepository) UpsertEnvVars(ctx context.Context, workloadID string, vars []EnvVarRecord) error {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	const q = `
-		INSERT INTO workload_env_vars (workload_id, key, value_encrypted, is_secret)
-		VALUES ($1, $2, $3, $4)
-		ON CONFLICT (workload_id, key)
-		DO UPDATE SET value_encrypted = EXCLUDED.value_encrypted,
-		              is_secret = EXCLUDED.is_secret
-	`
-	for _, v := range vars {
-		if _, err := tx.Exec(ctx, q, workloadID, v.Key, v.ValueEncrypted, v.IsSecret); err != nil {
-			return err
+	return r.execInTx(ctx, func(q dbtx) error {
+		const stmt = `
+			INSERT INTO workload_env_vars (workload_id, key, value_encrypted, is_secret)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (workload_id, key)
+			DO UPDATE SET value_encrypted = EXCLUDED.value_encrypted,
+			              is_secret = EXCLUDED.is_secret
+		`
+		for _, v := range vars {
+			if _, err := q.Exec(ctx, stmt, workloadID, v.Key, v.ValueEncrypted, v.IsSecret); err != nil {
+				return mapPgErr(err)
+			}
 		}
-	}
-	return tx.Commit(ctx)
+		return nil
+	})
 }
 
 func (r *PostgresRepository) ListEnvVars(ctx context.Context, workloadID string) ([]EnvVarRecord, error) {
@@ -326,7 +364,7 @@ func (r *PostgresRepository) ListEnvVars(ctx context.Context, workloadID string)
 		SELECT id, workload_id, key, value_encrypted, is_secret, created_at, updated_at
 		FROM workload_env_vars WHERE workload_id = $1 ORDER BY key ASC
 	`
-	rows, err := r.pool.Query(ctx, q, workloadID)
+	rows, err := r.q.Query(ctx, q, workloadID)
 	if err != nil {
 		return nil, err
 	}
@@ -349,7 +387,7 @@ func (r *PostgresRepository) FindEnvVar(ctx context.Context, workloadID, key str
 		FROM workload_env_vars WHERE workload_id = $1 AND key = $2
 	`
 	var v EnvVarRecord
-	err := r.pool.QueryRow(ctx, q, workloadID, key).
+	err := r.q.QueryRow(ctx, q, workloadID, key).
 		Scan(&v.ID, &v.WorkloadID, &v.Key, &v.ValueEncrypted, &v.IsSecret, &v.CreatedAt, &v.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -361,7 +399,7 @@ func (r *PostgresRepository) FindEnvVar(ctx context.Context, workloadID, key str
 }
 
 func (r *PostgresRepository) DeleteEnvVar(ctx context.Context, workloadID, key string) error {
-	tag, err := r.pool.Exec(ctx, `DELETE FROM workload_env_vars WHERE workload_id = $1 AND key = $2`, workloadID, key)
+	tag, err := r.q.Exec(ctx, `DELETE FROM workload_env_vars WHERE workload_id = $1 AND key = $2`, workloadID, key)
 	if err != nil {
 		return err
 	}
@@ -372,28 +410,24 @@ func (r *PostgresRepository) DeleteEnvVar(ctx context.Context, workloadID, key s
 }
 
 func (r *PostgresRepository) ReplaceDependencies(ctx context.Context, workloadID string, dependsOnIDs []string) error {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if _, err := tx.Exec(ctx, `DELETE FROM workload_dependencies WHERE workload_id = $1`, workloadID); err != nil {
-		return err
-	}
-	for _, depID := range dependsOnIDs {
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO workload_dependencies (workload_id, depends_on_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-			workloadID, depID,
-		); err != nil {
-			return mapPgErr(err)
+	return r.execInTx(ctx, func(q dbtx) error {
+		if _, err := q.Exec(ctx, `DELETE FROM workload_dependencies WHERE workload_id = $1`, workloadID); err != nil {
+			return err
 		}
-	}
-	return tx.Commit(ctx)
+		for _, depID := range dependsOnIDs {
+			if _, err := q.Exec(ctx,
+				`INSERT INTO workload_dependencies (workload_id, depends_on_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+				workloadID, depID,
+			); err != nil {
+				return mapPgErr(err)
+			}
+		}
+		return nil
+	})
 }
 
 func (r *PostgresRepository) ListDependencyEdges(ctx context.Context) (map[string][]string, error) {
-	rows, err := r.pool.Query(ctx, `SELECT workload_id, depends_on_id FROM workload_dependencies`)
+	rows, err := r.q.Query(ctx, `SELECT workload_id, depends_on_id FROM workload_dependencies`)
 	if err != nil {
 		return nil, err
 	}
@@ -441,37 +475,33 @@ func (r *PostgresRepository) ListDependentWorkloads(ctx context.Context, workloa
 }
 
 func (r *PostgresRepository) ReplaceInstances(ctx context.Context, workloadID string, instances []Instance) error {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if _, err := tx.Exec(ctx, `DELETE FROM workload_instances WHERE workload_id = $1`, workloadID); err != nil {
-		return err
-	}
-	const q = `
-		INSERT INTO workload_instances (
-			workload_id, replica_index, container_id, container_name, node_name, state, health_status, host_ports, last_checked_at
-		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
-	`
-	for _, inst := range instances {
-		portsJSON, _ := json.Marshal(inst.HostPorts)
-		if inst.HostPorts == nil {
-			portsJSON = []byte("[]")
-		}
-		node := inst.NodeName
-		if node == "" {
-			node = "local"
-		}
-		if _, err := tx.Exec(ctx, q,
-			workloadID, inst.ReplicaIndex, inst.ContainerID, inst.ContainerName, node, inst.State, inst.HealthStatus, portsJSON,
-		); err != nil {
+	return r.execInTx(ctx, func(q dbtx) error {
+		if _, err := q.Exec(ctx, `DELETE FROM workload_instances WHERE workload_id = $1`, workloadID); err != nil {
 			return err
 		}
-	}
-	return tx.Commit(ctx)
+		const stmt = `
+			INSERT INTO workload_instances (
+				workload_id, replica_index, container_id, container_name, node_name, state, health_status, host_ports, last_checked_at
+			)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+		`
+		for _, inst := range instances {
+			portsJSON, _ := json.Marshal(inst.HostPorts)
+			if inst.HostPorts == nil {
+				portsJSON = []byte("[]")
+			}
+			node := inst.NodeName
+			if node == "" {
+				node = "local"
+			}
+			if _, err := q.Exec(ctx, stmt,
+				workloadID, inst.ReplicaIndex, inst.ContainerID, inst.ContainerName, node, inst.State, inst.HealthStatus, portsJSON,
+			); err != nil {
+				return mapPgErr(err)
+			}
+		}
+		return nil
+	})
 }
 
 func (r *PostgresRepository) ListInstances(ctx context.Context, workloadID string) ([]Instance, error) {
@@ -479,7 +509,7 @@ func (r *PostgresRepository) ListInstances(ctx context.Context, workloadID strin
 		SELECT id, workload_id, replica_index, container_id, container_name, node_name, state, health_status, host_ports, last_checked_at, created_at, updated_at
 		FROM workload_instances WHERE workload_id = $1 ORDER BY replica_index ASC
 	`
-	rows, err := r.pool.Query(ctx, q, workloadID)
+	rows, err := r.q.Query(ctx, q, workloadID)
 	if err != nil {
 		return nil, err
 	}
@@ -505,7 +535,7 @@ func (r *PostgresRepository) ListInstances(ctx context.Context, workloadID strin
 }
 
 func (r *PostgresRepository) queryIDs(ctx context.Context, q, arg string) ([]string, error) {
-	rows, err := r.pool.Query(ctx, q, arg)
+	rows, err := r.q.Query(ctx, q, arg)
 	if err != nil {
 		return nil, err
 	}
@@ -522,7 +552,7 @@ func (r *PostgresRepository) queryIDs(ctx context.Context, q, arg string) ([]str
 }
 
 func (r *PostgresRepository) queryWorkloads(ctx context.Context, q string, args ...any) ([]Workload, error) {
-	rows, err := r.pool.Query(ctx, q, args...)
+	rows, err := r.q.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -575,8 +605,13 @@ func mapPgErr(err error) error {
 		return ErrNotFound
 	}
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && (pgErr.Code == "23505" || pgErr.Code == "23503") {
-		return ErrConflict
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "23505":
+			return ErrConflict
+		case "23503":
+			return ErrForeignKey
+		}
 	}
 	return err
 }

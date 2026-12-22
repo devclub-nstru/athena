@@ -16,13 +16,39 @@ import (
 	"github.com/devclub-nstru/athena/internal/workload"
 )
 
+// WorkloadStore is the narrow persistence seam scheduler needs from workload.
+type WorkloadStore interface {
+	ListWorkloads(ctx context.Context, projectID string, kind workload.Kind) ([]workload.Workload, error)
+	ListDependencyEdges(ctx context.Context) (map[string][]string, error)
+	ListPorts(ctx context.Context, workloadID string) ([]workload.Port, error)
+	ReplaceInstances(ctx context.Context, workloadID string, instances []workload.Instance) error
+	UpdateWorkloadStatus(ctx context.Context, workloadID string, status workload.Status, lastError string) error
+}
+
+// EnvDecryptor decrypts a workload's environment variables for container launch.
+type EnvDecryptor interface {
+	DecryptAllEnv(ctx context.Context, workloadID string) ([]string, error)
+}
+
+// ContainerRuntime is the narrow orchestration seam scheduler needs from Docker.
+type ContainerRuntime interface {
+	IsHealthy() bool
+	EnsureNetwork(ctx context.Context, name string) error
+	PullImage(ctx context.Context, image string) error
+	CreateAndStartContainer(ctx context.Context, spec runtime.ContainerSpec) (string, error)
+	StopContainer(ctx context.Context, containerID string, timeoutSeconds int) error
+	RemoveContainer(ctx context.Context, containerID string, force bool) error
+	RemoveVolume(ctx context.Context, name string, force bool) error
+	ListManagedContainers(ctx context.Context) ([]runtime.ContainerInfo, error)
+}
+
 // Controller reconciles desired workload state in PostgreSQL against actual
 // containers in the Runtime, respecting dependency health order. It is the sole
 // owner of Docker container and volume lifecycle mutations.
 type Controller struct {
-	repo      workload.Repository
-	svc       *workload.Service
-	rt        runtime.Runtime
+	repo      WorkloadStore
+	svc       EnvDecryptor
+	rt        ContainerRuntime
 	network   string
 	interval  time.Duration
 	logger    *slog.Logger
@@ -32,9 +58,9 @@ type Controller struct {
 
 // NewController constructs a dependency-aware scheduler/reconciler Controller.
 func NewController(
-	repo workload.Repository,
-	svc *workload.Service,
-	rt runtime.Runtime,
+	repo WorkloadStore,
+	svc EnvDecryptor,
+	rt ContainerRuntime,
 	network string,
 	interval time.Duration,
 	logger *slog.Logger,

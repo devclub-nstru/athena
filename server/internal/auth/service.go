@@ -552,44 +552,58 @@ func (s *Service) BootstrapAdmin(
 		keyName = "bootstrap-admin"
 	}
 
-	adminCount, err := s.repo.CountActiveAdmins(ctx)
-	if err != nil {
-		s.logger.Error("count active admins failed", "error", err)
-		return nil, nil, apperror.Internal("failed to check existing admins")
-	}
-	if adminCount > 0 && !force {
-		return nil, nil, apperror.Conflict("admin_already_exists", "an active admin already exists; re-run with --force to override")
-	}
+	var (
+		user   *User
+		record *BackupKey
+		pemStr string
+	)
+	if err := s.repo.WithTx(ctx, func(tx Repository) error {
+		adminCount, err := tx.CountActiveAdmins(ctx)
+		if err != nil {
+			s.logger.Error("count active admins failed", "error", err)
+			return apperror.Internal("failed to check existing admins")
+		}
+		if adminCount > 0 && !force {
+			return apperror.Conflict("admin_already_exists", "an active admin already exists; re-run with --force to override")
+		}
 
-	if _, err := s.repo.FindUserByEmail(ctx, email); err == nil {
-		return nil, nil, apperror.Conflict("email_already_exists", "a user with this email already exists")
-	} else if !errors.Is(err, ErrNotFound) {
-		s.logger.Error("lookup bootstrap admin email failed", "error", err)
-		return nil, nil, apperror.Internal("failed to check email availability")
-	}
+		if _, err := tx.FindUserByEmail(ctx, email); err == nil {
+			return apperror.Conflict("email_already_exists", "a user with this email already exists")
+		} else if !errors.Is(err, ErrNotFound) {
+			s.logger.Error("lookup bootstrap admin email failed", "error", err)
+			return apperror.Internal("failed to check email availability")
+		}
 
-	user, err := s.repo.CreateAdminUser(ctx, email, name)
-	if err != nil {
-		s.logger.Error("create bootstrap admin failed", "error", err)
-		return nil, nil, apperror.Internal("failed to create admin user")
-	}
+		u, err := tx.CreateAdminUser(ctx, email, name)
+		if err != nil {
+			s.logger.Error("create bootstrap admin failed", "error", err)
+			return apperror.Internal("failed to create admin user")
+		}
 
-	keyID, fingerprint, pemStr, err := s.signer.IssueBackupKey(user.ID, expiresAt)
-	if err != nil {
-		s.logger.Error("issue bootstrap admin key failed", "error", err)
-		return nil, nil, apperror.Internal("failed to issue backup key")
-	}
+		keyID, fingerprint, pem, err := s.signer.IssueBackupKey(u.ID, expiresAt)
+		if err != nil {
+			s.logger.Error("issue bootstrap admin key failed", "error", err)
+			return apperror.Internal("failed to issue backup key")
+		}
 
-	record, err := s.repo.CreateBackupKey(ctx, &BackupKey{
-		UserID:      user.ID,
-		Name:        keyName,
-		KeyID:       keyID,
-		Fingerprint: fingerprint,
-		ExpiresAt:   expiresAt,
-	})
-	if err != nil {
-		s.logger.Error("persist bootstrap admin key failed", "error", err)
-		return nil, nil, apperror.Internal("failed to save backup key")
+		rec, err := tx.CreateBackupKey(ctx, &BackupKey{
+			UserID:      u.ID,
+			Name:        keyName,
+			KeyID:       keyID,
+			Fingerprint: fingerprint,
+			ExpiresAt:   expiresAt,
+		})
+		if err != nil {
+			s.logger.Error("persist bootstrap admin key failed", "error", err)
+			return apperror.Internal("failed to save backup key")
+		}
+
+		user = u
+		record = rec
+		pemStr = pem
+		return nil
+	}); err != nil {
+		return nil, nil, err
 	}
 
 	s.recordAudit(ctx, audit.Event{
@@ -621,54 +635,68 @@ func (s *Service) PromoteExistingToAdmin(
 		keyName = "bootstrap-admin"
 	}
 
-	user, err := s.repo.FindUserByEmail(ctx, email)
-	if errors.Is(err, ErrNotFound) {
-		return nil, nil, apperror.NotFound("user_not_found", "user not found")
-	}
-	if err != nil {
-		s.logger.Error("lookup user to promote failed", "error", err)
-		return nil, nil, apperror.Internal("failed to load user")
-	}
-
-	adminCount, err := s.repo.CountActiveAdmins(ctx)
-	if err != nil {
-		s.logger.Error("count active admins failed", "error", err)
-		return nil, nil, apperror.Internal("failed to check existing admins")
-	}
-	if adminCount > 0 && !force {
-		return nil, nil, apperror.Conflict("admin_already_exists", "an active admin already exists; re-run with --force to override")
-	}
-
-	if user.Role != RoleAdmin {
-		user, err = s.repo.UpdateUserRole(ctx, user.ID, RoleAdmin)
-		if err != nil {
-			s.logger.Error("promote user to admin failed", "error", err)
-			return nil, nil, apperror.Internal("failed to promote user to admin")
+	var (
+		user   *User
+		record *BackupKey
+		pemStr string
+	)
+	if err := s.repo.WithTx(ctx, func(tx Repository) error {
+		u, err := tx.FindUserByEmail(ctx, email)
+		if errors.Is(err, ErrNotFound) {
+			return apperror.NotFound("user_not_found", "user not found")
 		}
-	}
-	if !user.IsActive {
-		user, err = s.repo.UpdateUserActive(ctx, user.ID, true)
 		if err != nil {
-			s.logger.Error("activate promoted admin failed", "error", err)
-			return nil, nil, apperror.Internal("failed to activate user")
+			s.logger.Error("lookup user to promote failed", "error", err)
+			return apperror.Internal("failed to load user")
 		}
-	}
 
-	keyID, fingerprint, pemStr, err := s.signer.IssueBackupKey(user.ID, expiresAt)
-	if err != nil {
-		s.logger.Error("issue backup key for promoted admin failed", "error", err)
-		return nil, nil, apperror.Internal("failed to issue backup key")
-	}
-	record, err := s.repo.CreateBackupKey(ctx, &BackupKey{
-		UserID:      user.ID,
-		Name:        keyName,
-		KeyID:       keyID,
-		Fingerprint: fingerprint,
-		ExpiresAt:   expiresAt,
-	})
-	if err != nil {
-		s.logger.Error("persist backup key for promoted admin failed", "error", err)
-		return nil, nil, apperror.Internal("failed to save backup key")
+		adminCount, err := tx.CountActiveAdmins(ctx)
+		if err != nil {
+			s.logger.Error("count active admins failed", "error", err)
+			return apperror.Internal("failed to check existing admins")
+		}
+		if adminCount > 0 && !force {
+			return apperror.Conflict("admin_already_exists", "an active admin already exists; re-run with --force to override")
+		}
+
+		if u.Role != RoleAdmin {
+			u, err = tx.UpdateUserRole(ctx, u.ID, RoleAdmin)
+			if err != nil {
+				s.logger.Error("promote user to admin failed", "error", err)
+				return apperror.Internal("failed to promote user to admin")
+			}
+		}
+		if !u.IsActive {
+			u, err = tx.UpdateUserActive(ctx, u.ID, true)
+			if err != nil {
+				s.logger.Error("activate promoted admin failed", "error", err)
+				return apperror.Internal("failed to activate user")
+			}
+		}
+
+		keyID, fingerprint, pem, err := s.signer.IssueBackupKey(u.ID, expiresAt)
+		if err != nil {
+			s.logger.Error("issue backup key for promoted admin failed", "error", err)
+			return apperror.Internal("failed to issue backup key")
+		}
+		rec, err := tx.CreateBackupKey(ctx, &BackupKey{
+			UserID:      u.ID,
+			Name:        keyName,
+			KeyID:       keyID,
+			Fingerprint: fingerprint,
+			ExpiresAt:   expiresAt,
+		})
+		if err != nil {
+			s.logger.Error("persist backup key for promoted admin failed", "error", err)
+			return apperror.Internal("failed to save backup key")
+		}
+
+		user = u
+		record = rec
+		pemStr = pem
+		return nil
+	}); err != nil {
+		return nil, nil, err
 	}
 
 	s.recordAudit(ctx, audit.Event{
@@ -699,33 +727,45 @@ func (s *Service) UpdateUserRole(ctx context.Context, targetUserID string, newRo
 		return nil, apperror.BadRequest("invalid_role", "role must be one of: viewer, developer, admin")
 	}
 
-	target, err := s.repo.FindUserByID(ctx, targetUserID)
-	if errors.Is(err, ErrNotFound) {
-		return nil, apperror.NotFound("user_not_found", "user not found")
-	}
-	if err != nil {
-		s.logger.Error("lookup user for role update failed", "error", err)
-		return nil, apperror.Internal("failed to load user")
-	}
-
-	if target.Role == RoleAdmin && target.IsActive && newRole != RoleAdmin {
-		if err := s.ensureNotLastAdmin(ctx); err != nil {
-			return nil, err
+	var (
+		prevRole Role
+		updated  *User
+	)
+	if err := s.repo.WithTx(ctx, func(tx Repository) error {
+		target, err := tx.FindUserByID(ctx, targetUserID)
+		if errors.Is(err, ErrNotFound) {
+			return apperror.NotFound("user_not_found", "user not found")
 		}
+		if err != nil {
+			s.logger.Error("lookup user for role update failed", "error", err)
+			return apperror.Internal("failed to load user")
+		}
+		prevRole = target.Role
+
+		if target.Role == RoleAdmin && target.IsActive && newRole != RoleAdmin {
+			if err := s.ensureNotLastAdmin(ctx, tx); err != nil {
+				return err
+			}
+		}
+
+		u, err := tx.UpdateUserRole(ctx, targetUserID, newRole)
+		if err != nil {
+			s.logger.Error("update user role failed", "error", err)
+			return apperror.Internal("failed to update user role")
+		}
+		updated = u
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
-	updated, err := s.repo.UpdateUserRole(ctx, targetUserID, newRole)
-	if err != nil {
-		s.logger.Error("update user role failed", "error", err)
-		return nil, apperror.Internal("failed to update user role")
-	}
 	s.cache.deleteByUser(targetUserID)
 	s.recordAudit(ctx, audit.Event{
 		Action:     audit.ActionUserRoleChanged,
 		Outcome:    audit.OutcomeSuccess,
 		TargetType: audit.TargetUser,
 		TargetID:   targetUserID,
-		Metadata:   map[string]any{"from": string(target.Role), "to": string(newRole)},
+		Metadata:   map[string]any{"from": string(prevRole), "to": string(newRole)},
 	})
 	return updated, nil
 }
@@ -733,45 +773,59 @@ func (s *Service) UpdateUserRole(ctx context.Context, targetUserID string, newRo
 // UpdateUserStatus enables or disables a user while protecting the last active
 // admin. Disabling a user revokes all of their active sessions.
 func (s *Service) UpdateUserStatus(ctx context.Context, targetUserID string, isActive bool) (*User, error) {
-	target, err := s.repo.FindUserByID(ctx, targetUserID)
-	if errors.Is(err, ErrNotFound) {
-		return nil, apperror.NotFound("user_not_found", "user not found")
-	}
-	if err != nil {
-		s.logger.Error("lookup user for status update failed", "error", err)
-		return nil, apperror.Internal("failed to load user")
-	}
-
-	if target.Role == RoleAdmin && target.IsActive && !isActive {
-		if err := s.ensureNotLastAdmin(ctx); err != nil {
-			return nil, err
+	var (
+		prevActive bool
+		updated    *User
+	)
+	if err := s.repo.WithTx(ctx, func(tx Repository) error {
+		target, err := tx.FindUserByID(ctx, targetUserID)
+		if errors.Is(err, ErrNotFound) {
+			return apperror.NotFound("user_not_found", "user not found")
 		}
-	}
+		if err != nil {
+			s.logger.Error("lookup user for status update failed", "error", err)
+			return apperror.Internal("failed to load user")
+		}
+		prevActive = target.IsActive
 
-	updated, err := s.repo.UpdateUserActive(ctx, targetUserID, isActive)
-	if err != nil {
-		s.logger.Error("update user status failed", "error", err)
-		return nil, apperror.Internal("failed to update user status")
+		if target.Role == RoleAdmin && target.IsActive && !isActive {
+			if err := s.ensureNotLastAdmin(ctx, tx); err != nil {
+				return err
+			}
+		}
+
+		u, err := tx.UpdateUserActive(ctx, targetUserID, isActive)
+		if err != nil {
+			s.logger.Error("update user status failed", "error", err)
+			return apperror.Internal("failed to update user status")
+		}
+		if !isActive {
+			if err := tx.RevokeSessionsByUserID(ctx, targetUserID); err != nil {
+				s.logger.Error("revoke disabled user sessions failed", "error", err)
+				return apperror.Internal("failed to revoke user sessions")
+			}
+		}
+		updated = u
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	if !isActive {
 		s.cache.deleteByUser(targetUserID)
-		if err := s.repo.RevokeSessionsByUserID(ctx, targetUserID); err != nil {
-			s.logger.Error("revoke disabled user sessions failed", "error", err)
-		}
 	}
 	s.recordAudit(ctx, audit.Event{
 		Action:     audit.ActionUserStatusChanged,
 		Outcome:    audit.OutcomeSuccess,
 		TargetType: audit.TargetUser,
 		TargetID:   targetUserID,
-		Metadata:   map[string]any{"from": target.IsActive, "to": isActive},
+		Metadata:   map[string]any{"from": prevActive, "to": isActive},
 	})
 	return updated, nil
 }
 
-func (s *Service) ensureNotLastAdmin(ctx context.Context) error {
-	count, err := s.repo.CountActiveAdmins(ctx)
+func (s *Service) ensureNotLastAdmin(ctx context.Context, repo Repository) error {
+	count, err := repo.CountActiveAdmins(ctx)
 	if err != nil {
 		s.logger.Error("count active admins failed", "error", err)
 		return apperror.Internal("failed to verify admin count")

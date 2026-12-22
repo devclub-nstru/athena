@@ -22,10 +22,18 @@ const (
 	maxStatsConcurrency   = 6
 )
 
+// DockerStatsReader is the narrow consumer seam telemetry needs from Docker.
+type DockerStatsReader interface {
+	IsHealthy() bool
+	InspectDaemonInfo(ctx context.Context) (*runtime.DaemonInfo, error)
+	ListAllContainers(ctx context.Context) ([]runtime.ContainerInfo, error)
+	GetContainerStats(ctx context.Context, containerID string) (*runtime.ContainerStats, error)
+}
+
 // Collector periodically samples host OS and Docker container metrics into a
 // bounded in-memory ring buffer so API reads are instant and low-overhead.
 type Collector struct {
-	rt       runtime.Runtime
+	rt       DockerStatsReader
 	interval time.Duration
 	logger   *slog.Logger
 
@@ -39,7 +47,7 @@ type Collector struct {
 }
 
 // NewCollector constructs a telemetry Collector.
-func NewCollector(rt runtime.Runtime, interval time.Duration, logger *slog.Logger) *Collector {
+func NewCollector(rt DockerStatsReader, interval time.Duration, logger *slog.Logger) *Collector {
 	if interval <= 0 {
 		interval = DefaultSampleInterval
 	}

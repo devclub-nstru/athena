@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"testing"
 
 	"github.com/devclub-nstru/athena/internal/crypto"
@@ -20,9 +19,7 @@ type fakeRuntime struct {
 	seq            int
 }
 
-func (f *fakeRuntime) Ping(_ context.Context) error                    { return nil }
 func (f *fakeRuntime) IsHealthy() bool                                 { return f.healthy }
-func (f *fakeRuntime) StartMonitor(_ context.Context)                  {}
 func (f *fakeRuntime) EnsureNetwork(_ context.Context, _ string) error { return nil }
 func (f *fakeRuntime) PullImage(_ context.Context, _ string) error     { return nil }
 func (f *fakeRuntime) CreateAndStartContainer(_ context.Context, spec runtime.ContainerSpec) (string, error) {
@@ -50,9 +47,6 @@ func (f *fakeRuntime) RemoveVolume(_ context.Context, name string, _ bool) error
 	f.removedVolumes = append(f.removedVolumes, name)
 	return nil
 }
-func (f *fakeRuntime) ExecInContainer(_ context.Context, _ string, _ []string) (string, error) {
-	return "", nil
-}
 func (f *fakeRuntime) ListManagedContainers(_ context.Context) ([]runtime.ContainerInfo, error) {
 	out := make([]runtime.ContainerInfo, 0, len(f.containers))
 	for _, c := range f.containers {
@@ -60,24 +54,8 @@ func (f *fakeRuntime) ListManagedContainers(_ context.Context) ([]runtime.Contai
 	}
 	return out, nil
 }
-func (f *fakeRuntime) ListAllContainers(ctx context.Context) ([]runtime.ContainerInfo, error) {
-	return f.ListManagedContainers(ctx)
-}
-func (f *fakeRuntime) InspectDaemonInfo(_ context.Context) (*runtime.DaemonInfo, error) {
-	return &runtime.DaemonInfo{}, nil
-}
-func (f *fakeRuntime) GetContainerStats(_ context.Context, _ string) (*runtime.ContainerStats, error) {
-	return &runtime.ContainerStats{}, nil
-}
-func (f *fakeRuntime) GetContainerLogs(_ context.Context, _ string, _ int) (string, error) {
-	return "", nil
-}
-func (f *fakeRuntime) StreamContainerLogs(_ context.Context, _ string, _ int) (io.ReadCloser, error) {
-	return nil, nil
-}
 
 type fakeStore struct {
-	workload.Repository
 	order     []string
 	workloads map[string]*workload.Workload
 	edges     map[string][]string
@@ -87,6 +65,23 @@ type fakeStore struct {
 	statuses  map[string]workload.Status
 	lastErrs  map[string]string
 	instances map[string][]workload.Instance
+	cipher    *crypto.Cipher
+}
+
+func (s *fakeStore) DecryptAllEnv(_ context.Context, id string) ([]string, error) {
+	if s.envErr != nil {
+		return nil, s.envErr
+	}
+	recs := s.envVars[id]
+	out := make([]string, 0, len(recs))
+	for _, r := range recs {
+		val, err := s.cipher.Decrypt(r.ValueEncrypted)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r.Key+"="+val)
+	}
+	return out, nil
 }
 
 func (s *fakeStore) ListWorkloads(_ context.Context, _ string, _ workload.Kind) ([]workload.Workload, error) {
@@ -148,8 +143,8 @@ func TestControllerReverseOrderTopologicalSortAndScaling(t *testing.T) {
 	}
 	rt := &fakeRuntime{healthy: true, containers: make(map[string]runtime.ContainerInfo)}
 	cipher, _ := crypto.NewCipherFromBytes([]byte("test-key"))
-	svc := workload.NewService(store, cipher, nil, nil)
-	ctrl := NewController(store, svc, rt, "athena-net", 0, nil)
+	store.cipher = cipher
+	ctrl := NewController(store, store, rt, "athena-net", 0, nil)
 
 	// 1. With db stopped, api must stay waiting_deps.
 	ctrl.ReconcileOnce(ctx)
@@ -206,8 +201,8 @@ func TestControllerConvergesSpecDriftAndDeadContainers(t *testing.T) {
 		instances: make(map[string][]workload.Instance),
 	}
 	rt := &fakeRuntime{healthy: true, containers: make(map[string]runtime.ContainerInfo)}
-	svc := workload.NewService(store, cipher, nil, nil)
-	ctrl := NewController(store, svc, rt, "athena-net", 0, nil)
+	store.cipher = cipher
+	ctrl := NewController(store, store, rt, "athena-net", 0, nil)
 
 	// Initial boot
 	ctrl.ReconcileOnce(ctx)
@@ -260,8 +255,8 @@ func TestControllerPropagatesEnvDecryptErrors(t *testing.T) {
 		instances: make(map[string][]workload.Instance),
 	}
 	rt := &fakeRuntime{healthy: true, containers: make(map[string]runtime.ContainerInfo)}
-	svc := workload.NewService(store, cipher, nil, nil)
-	ctrl := NewController(store, svc, rt, "athena-net", 0, nil)
+	store.cipher = cipher
+	ctrl := NewController(store, store, rt, "athena-net", 0, nil)
 
 	ctrl.ReconcileOnce(ctx)
 	if store.statuses["app"] != workload.StatusFailed {
@@ -289,8 +284,8 @@ func TestControllerDeleteWorkloadSafety(t *testing.T) {
 		instances: make(map[string][]workload.Instance),
 	}
 	rt := &fakeRuntime{healthy: true, containers: make(map[string]runtime.ContainerInfo)}
-	svc := workload.NewService(store, cipher, nil, nil)
-	ctrl := NewController(store, svc, rt, "athena-net", 0, nil)
+	store.cipher = cipher
+	ctrl := NewController(store, store, rt, "athena-net", 0, nil)
 
 	ctrl.ReconcileOnce(ctx)
 	if len(rt.containers) != 1 {
