@@ -1,0 +1,158 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/joho/godotenv"
+)
+
+// Config holds all runtime configuration loaded from environment variables.
+type Config struct {
+	Env      string
+	HTTP     HTTPConfig
+	Database DatabaseConfig
+}
+
+// HTTPConfig holds HTTP server and timeout settings.
+type HTTPConfig struct {
+	Port            string
+	ReadTimeout     time.Duration
+	WriteTimeout    time.Duration
+	IdleTimeout     time.Duration
+	RequestTimeout  time.Duration
+	ShutdownTimeout time.Duration
+}
+
+// DatabaseConfig holds PostgreSQL connection and pool settings.
+type DatabaseConfig struct {
+	URL             string
+	MaxConns        int32
+	MinConns        int32
+	MaxConnLifetime time.Duration
+	MaxConnIdleTime time.Duration
+	ConnectTimeout  time.Duration
+}
+
+// Addr returns the listen address formatted for net/http.Server.
+func (c HTTPConfig) Addr() string {
+	return ":" + c.Port
+}
+
+// Load reads variables from .env (if present) and the process environment.
+func Load() (*Config, error) {
+	// Ignore errors when .env is absent so production environments using
+	// real environment variables work without a file on disk.
+	_ = godotenv.Load()
+
+	databaseURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
+	if databaseURL == "" {
+		return nil, errors.New("DATABASE_URL is required")
+	}
+
+	readTimeout, err := getDurationEnv("HTTP_READ_TIMEOUT", 15*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	writeTimeout, err := getDurationEnv("HTTP_WRITE_TIMEOUT", 15*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	idleTimeout, err := getDurationEnv("HTTP_IDLE_TIMEOUT", 60*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	requestTimeout, err := getDurationEnv("REQUEST_TIMEOUT", 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	shutdownTimeout, err := getDurationEnv("HTTP_SHUTDOWN_TIMEOUT", 15*time.Second)
+	if err != nil {
+		return nil, err
+	}
+
+	maxConns, err := getInt32Env("DB_MAX_CONNS", 25)
+	if err != nil {
+		return nil, err
+	}
+	minConns, err := getInt32Env("DB_MIN_CONNS", 5)
+	if err != nil {
+		return nil, err
+	}
+	if maxConns < minConns {
+		return nil, fmt.Errorf("DB_MAX_CONNS (%d) must be >= DB_MIN_CONNS (%d)", maxConns, minConns)
+	}
+
+	maxConnLifetime, err := getDurationEnv("DB_MAX_CONN_LIFETIME", time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	maxConnIdleTime, err := getDurationEnv("DB_MAX_CONN_IDLE_TIME", 30*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	connectTimeout, err := getDurationEnv("DB_CONNECT_TIMEOUT", 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+
+	port := getEnv("PORT", "8080")
+	if _, err := strconv.Atoi(port); err != nil {
+		return nil, fmt.Errorf("invalid PORT %q: %w", port, err)
+	}
+
+	return &Config{
+		Env: getEnv("APP_ENV", "development"),
+		HTTP: HTTPConfig{
+			Port:            port,
+			ReadTimeout:     readTimeout,
+			WriteTimeout:    writeTimeout,
+			IdleTimeout:     idleTimeout,
+			RequestTimeout:  requestTimeout,
+			ShutdownTimeout: shutdownTimeout,
+		},
+		Database: DatabaseConfig{
+			URL:             databaseURL,
+			MaxConns:        maxConns,
+			MinConns:        minConns,
+			MaxConnLifetime: maxConnLifetime,
+			MaxConnIdleTime: maxConnIdleTime,
+			ConnectTimeout:  connectTimeout,
+		},
+	}, nil
+}
+
+func getEnv(key, fallback string) string {
+	if val := strings.TrimSpace(os.Getenv(key)); val != "" {
+		return val
+	}
+	return fallback
+}
+
+func getInt32Env(key string, fallback int32) (int32, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseInt(raw, 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: %w", key, raw, err)
+	}
+	return int32(parsed), nil
+}
+
+func getDurationEnv(key string, fallback time.Duration) (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: %w", key, raw, err)
+	}
+	return parsed, nil
+}
