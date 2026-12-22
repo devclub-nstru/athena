@@ -13,11 +13,24 @@ import (
 
 // Config holds all runtime configuration loaded from environment variables.
 type Config struct {
-	Env      string
-	HTTP     HTTPConfig
-	Database DatabaseConfig
-	Kael     KaelConfig
-	Auth     AuthConfig
+	Env       string
+	HTTP      HTTPConfig
+	Database  DatabaseConfig
+	Kael      KaelConfig
+	Auth      AuthConfig
+	RateLimit RateLimitConfig
+}
+
+// RateLimitConfig holds in-memory token bucket rate limit settings.
+type RateLimitConfig struct {
+	UnauthRPS        float64
+	UnauthBurst      int
+	UnauthMaxBuckets int
+	AuthRPS          float64
+	AuthBurst        int
+	AuthMaxBuckets   int
+	IdleTTL          time.Duration
+	CleanupInterval  time.Duration
 }
 
 // KaelConfig holds OpenID Connect settings for the Kael auth provider.
@@ -169,6 +182,39 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
+	unauthRPS, err := getInt32Env("RATE_LIMIT_UNAUTH_RPS", 500)
+	if err != nil {
+		return nil, err
+	}
+	unauthBurst, err := getInt32Env("RATE_LIMIT_UNAUTH_BURST", unauthRPS)
+	if err != nil {
+		return nil, err
+	}
+	unauthMaxBuckets, err := getInt32Env("RATE_LIMIT_UNAUTH_MAX_BUCKETS", 50000)
+	if err != nil {
+		return nil, err
+	}
+	authRPS, err := getInt32Env("RATE_LIMIT_AUTH_RPS", 100)
+	if err != nil {
+		return nil, err
+	}
+	authBurst, err := getInt32Env("RATE_LIMIT_AUTH_BURST", authRPS)
+	if err != nil {
+		return nil, err
+	}
+	authMaxBuckets, err := getInt32Env("RATE_LIMIT_AUTH_MAX_BUCKETS", 50000)
+	if err != nil {
+		return nil, err
+	}
+	rlIdleTTL, err := getDurationEnv("RATE_LIMIT_IDLE_TTL", 5*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	rlCleanupInterval, err := getDurationEnv("RATE_LIMIT_CLEANUP_INTERVAL", time.Minute)
+	if err != nil {
+		return nil, err
+	}
+
 	port := getEnv("PORT", "8080")
 	if _, err := strconv.Atoi(port); err != nil {
 		return nil, fmt.Errorf("invalid PORT %q: %w", port, err)
@@ -202,6 +248,16 @@ func Load() (*Config, error) {
 		Auth: AuthConfig{
 			PrivateKeyPath:         strings.TrimSpace(os.Getenv("AUTH_PRIVATE_KEY_PATH")),
 			PreviousPublicKeyPaths: getCSVEnv("AUTH_PREVIOUS_PUBLIC_KEY_PATHS"),
+		},
+		RateLimit: RateLimitConfig{
+			UnauthRPS:        float64(unauthRPS),
+			UnauthBurst:      int(unauthBurst),
+			UnauthMaxBuckets: int(unauthMaxBuckets),
+			AuthRPS:          float64(authRPS),
+			AuthBurst:        int(authBurst),
+			AuthMaxBuckets:   int(authMaxBuckets),
+			IdleTTL:          rlIdleTTL,
+			CleanupInterval:  rlCleanupInterval,
 		},
 	}, nil
 }

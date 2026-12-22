@@ -6,24 +6,36 @@ import (
 	"github.com/devclub-nstru/athena/internal/auth"
 	"github.com/devclub-nstru/athena/internal/config"
 	"github.com/devclub-nstru/athena/internal/database"
+	"github.com/devclub-nstru/athena/internal/ratelimit"
 )
 
 // App is the central container that owns shared dependencies and serves as the
 // base point of interaction for routers, handlers, and services.
 type App struct {
-	Config *config.Config
-	Logger *slog.Logger
-	DB     *database.DB
-	Auth   *auth.Service
+	Config        *config.Config
+	Logger        *slog.Logger
+	DB            *database.DB
+	Auth          *auth.Service
+	UnauthLimiter *ratelimit.Limiter
+	AuthLimiter   *ratelimit.Limiter
 }
 
 // New constructs an App with its core dependencies.
-func New(cfg *config.Config, logger *slog.Logger, db *database.DB, authSvc *auth.Service) *App {
+func New(
+	cfg *config.Config,
+	logger *slog.Logger,
+	db *database.DB,
+	authSvc *auth.Service,
+	unauthLimiter *ratelimit.Limiter,
+	authLimiter *ratelimit.Limiter,
+) *App {
 	return &App{
-		Config: cfg,
-		Logger: logger,
-		DB:     db,
-		Auth:   authSvc,
+		Config:        cfg,
+		Logger:        logger,
+		DB:            db,
+		Auth:          authSvc,
+		UnauthLimiter: unauthLimiter,
+		AuthLimiter:   authLimiter,
 	}
 }
 

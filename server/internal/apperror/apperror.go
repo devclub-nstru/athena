@@ -61,6 +61,11 @@ func Conflict(code, message string) *Error {
 	return New(http.StatusConflict, code, message)
 }
 
+// TooManyRequests returns a 429 error.
+func TooManyRequests(code, message string) *Error {
+	return New(http.StatusTooManyRequests, code, message)
+}
+
 // ServiceUnavailable returns a 503 error.
 func ServiceUnavailable(code, message string) *Error {
 	return New(http.StatusServiceUnavailable, code, message)

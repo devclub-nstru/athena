@@ -33,6 +33,12 @@ func run() error {
 	if app.Auth != nil {
 		app.Auth.StartSessionCleanup(ctx, auth.DefaultSessionCleanupInterval, auth.DefaultSessionRetention)
 	}
+	if app.UnauthLimiter != nil {
+		app.UnauthLimiter.StartCleanup(ctx, app.Config.RateLimit.CleanupInterval)
+	}
+	if app.AuthLimiter != nil {
+		app.AuthLimiter.StartCleanup(ctx, app.Config.RateLimit.CleanupInterval)
+	}
 
 	errCh := make(chan error, 1)
 	go func() {

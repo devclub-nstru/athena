@@ -7,6 +7,7 @@ import (
 	"github.com/devclub-nstru/athena/internal/auth"
 	"github.com/devclub-nstru/athena/internal/health"
 	appmiddleware "github.com/devclub-nstru/athena/internal/middleware"
+	"github.com/devclub-nstru/athena/internal/ratelimit"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 )
@@ -22,16 +23,17 @@ func New(app *application.App) *chi.Mux {
 	r.Use(middleware.Timeout(app.Config.HTTP.RequestTimeout))
 
 	// Always expose /health so the frontend and probes can inspect DB and auth state.
-	r.Get("/health", health.Handler(app))
+	r.With(ratelimit.Unauthenticated(app.UnauthLimiter)).Get("/health", health.Handler(app))
 
 	// Gate all application routes behind auth configuration.
 	r.Group(func(protected chi.Router) {
 		protected.Use(appmiddleware.RequireAuthConfigured(app))
 		if app.Auth != nil {
-			protected.Mount("/api/auth", auth.Routes(app.Auth))
+			protected.Mount("/api/auth", auth.Routes(app.Auth, app.UnauthLimiter, app.AuthLimiter))
 		} else {
 			// When auth is disabled, match /api/auth/* so the middleware rejects it with 503.
-			protected.HandleFunc("/api/auth/*", func(_ http.ResponseWriter, _ *http.Request) {})
+			protected.With(ratelimit.Unauthenticated(app.UnauthLimiter)).
+				HandleFunc("/api/auth/*", func(_ http.ResponseWriter, _ *http.Request) {})
 		}
 	})
 

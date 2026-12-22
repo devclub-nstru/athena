@@ -21,6 +21,15 @@ func FromContext(ctx context.Context) (*AuthContext, bool) {
 	return ac, ok && ac != nil
 }
 
+// UserIDFromRequest extracts the authenticated user's ID, or "" if absent.
+func UserIDFromRequest(r *http.Request) string {
+	ac, ok := FromContext(r.Context())
+	if !ok {
+		return ""
+	}
+	return ac.User.ID
+}
+
 // RequireAuth verifies the athena_session cookie and attaches AuthContext to
 // the request context.
 func RequireAuth(svc *Service) func(http.Handler) http.Handler {

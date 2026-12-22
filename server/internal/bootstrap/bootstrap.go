@@ -11,6 +11,7 @@ import (
 	"github.com/devclub-nstru/athena/internal/auth"
 	"github.com/devclub-nstru/athena/internal/config"
 	"github.com/devclub-nstru/athena/internal/database"
+	"github.com/devclub-nstru/athena/internal/ratelimit"
 	"github.com/devclub-nstru/athena/internal/router"
 )
 
@@ -50,7 +51,20 @@ func New(ctx context.Context) (*application.App, *http.Server, error) {
 		"kael", cfg.AllowsKaelAuth(),
 	)
 
-	app := application.New(cfg, logger, db, authSvc)
+	unauthLimiter := ratelimit.New(ratelimit.Config{
+		Rate:       cfg.RateLimit.UnauthRPS,
+		Burst:      cfg.RateLimit.UnauthBurst,
+		MaxBuckets: cfg.RateLimit.UnauthMaxBuckets,
+		IdleTTL:    cfg.RateLimit.IdleTTL,
+	})
+	authLimiter := ratelimit.New(ratelimit.Config{
+		Rate:       cfg.RateLimit.AuthRPS,
+		Burst:      cfg.RateLimit.AuthBurst,
+		MaxBuckets: cfg.RateLimit.AuthMaxBuckets,
+		IdleTTL:    cfg.RateLimit.IdleTTL,
+	})
+
+	app := application.New(cfg, logger, db, authSvc, unauthLimiter, authLimiter)
 	handler := router.New(app)
 
 	srv := &http.Server{

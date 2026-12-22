@@ -1,23 +1,31 @@
 package auth
 
-import "github.com/go-chi/chi/v5"
+import (
+	"github.com/devclub-nstru/athena/internal/ratelimit"
+	"github.com/go-chi/chi/v5"
+)
 
-// Routes builds the chi router for /api/auth endpoints.
-func Routes(svc *Service) chi.Router {
+// Routes builds the chi router for /api/auth endpoints with strict token bucket
+// rate limits on both public (per-IP) and authenticated (ip+userID) routes.
+func Routes(svc *Service, unauthLimiter, authLimiter *ratelimit.Limiter) chi.Router {
 	h := NewHandler(svc)
 	r := chi.NewRouter()
 
-	// Public auth flows
-	r.Post("/key/login", h.BackupKeyLogin)
-	r.Get("/kael/login", h.KaelLogin)
-	r.Get("/callback", h.KaelCallback)
-	r.Post("/kael/backchannel-logout", h.BackchannelLogout)
-	r.Post("/refresh", h.Refresh)
-	r.Post("/logout", h.Logout)
+	// Public auth flows (500/sec per IP by default)
+	r.Group(func(pub chi.Router) {
+		pub.Use(ratelimit.Unauthenticated(unauthLimiter))
+		pub.Post("/key/login", h.BackupKeyLogin)
+		pub.Get("/kael/login", h.KaelLogin)
+		pub.Get("/callback", h.KaelCallback)
+		pub.Post("/kael/backchannel-logout", h.BackchannelLogout)
+		pub.Post("/refresh", h.Refresh)
+		pub.Post("/logout", h.Logout)
+	})
 
-	// Authenticated endpoints
+	// Authenticated endpoints (100/sec per composite ip|userID by default)
 	r.Group(func(authed chi.Router) {
 		authed.Use(RequireAuth(svc))
+		authed.Use(ratelimit.Authenticated(authLimiter, UserIDFromRequest))
 		authed.Get("/me", h.Me)
 
 		// Active session / device management
