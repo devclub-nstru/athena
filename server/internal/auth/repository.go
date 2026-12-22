@@ -20,14 +20,20 @@ type Repository interface {
 	FindUserByKaelSub(ctx context.Context, sub string) (*User, error)
 	FindUserByEmail(ctx context.Context, email string) (*User, error)
 	CreateKaelUser(ctx context.Context, claims *KaelIDClaims) (*User, error)
+	CreateAdminUser(ctx context.Context, email, name string) (*User, error)
 	LinkAndUpdateKaelUser(ctx context.Context, userID string, claims *KaelIDClaims) (*User, error)
 	UpdateKaelUserProfile(ctx context.Context, userID string, claims *KaelIDClaims) (*User, error)
+	CountActiveAdmins(ctx context.Context) (int, error)
+	ListUsers(ctx context.Context) ([]User, error)
+	UpdateUserRole(ctx context.Context, id string, role Role) (*User, error)
+	UpdateUserActive(ctx context.Context, id string, isActive bool) (*User, error)
 
 	// Sessions
 	CreateSession(ctx context.Context, s *Session) (*Session, error)
 	FindActiveSessionByID(ctx context.Context, id string) (*Session, error)
 	RotateSessionRefreshToken(ctx context.Context, sessionID, newHash string, expiresAt time.Time) error
 	RevokeSession(ctx context.Context, id string) error
+	RevokeSessionsByUserID(ctx context.Context, userID string) error
 	RevokeSessionsByKaelSID(ctx context.Context, kaelSID string) error
 	RevokeSessionsByKaelSub(ctx context.Context, kaelSub string) error
 	TouchSession(ctx context.Context, id string) error
@@ -90,6 +96,67 @@ func (r *PostgresRepository) CreateKaelUser(ctx context.Context, claims *KaelIDC
 		claims.Name,
 		claims.Picture,
 	))
+}
+
+func (r *PostgresRepository) CreateAdminUser(ctx context.Context, email, name string) (*User, error) {
+	const q = `
+		INSERT INTO users (email, email_verified, name, role, is_active)
+		VALUES (LOWER($1), FALSE, $2, 'admin', TRUE)
+		RETURNING id, kael_sub, email, email_verified, name, picture_url, role, is_active, created_at, updated_at
+	`
+	return scanUser(r.pool.QueryRow(ctx, q, strings.TrimSpace(email), strings.TrimSpace(name)))
+}
+
+func (r *PostgresRepository) CountActiveAdmins(ctx context.Context) (int, error) {
+	const q = `SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = TRUE`
+	var count int
+	if err := r.pool.QueryRow(ctx, q).Scan(&count); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func (r *PostgresRepository) ListUsers(ctx context.Context) ([]User, error) {
+	const q = `
+		SELECT id, kael_sub, email, email_verified, name, picture_url, role, is_active, created_at, updated_at
+		FROM users
+		ORDER BY created_at ASC
+	`
+	rows, err := r.pool.Query(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	users := make([]User, 0)
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, err
+		}
+		users = append(users, *u)
+	}
+	return users, rows.Err()
+}
+
+func (r *PostgresRepository) UpdateUserRole(ctx context.Context, id string, role Role) (*User, error) {
+	const q = `
+		UPDATE users
+		SET role = $2
+		WHERE id = $1
+		RETURNING id, kael_sub, email, email_verified, name, picture_url, role, is_active, created_at, updated_at
+	`
+	return scanUser(r.pool.QueryRow(ctx, q, id, string(role)))
+}
+
+func (r *PostgresRepository) UpdateUserActive(ctx context.Context, id string, isActive bool) (*User, error) {
+	const q = `
+		UPDATE users
+		SET is_active = $2
+		WHERE id = $1
+		RETURNING id, kael_sub, email, email_verified, name, picture_url, role, is_active, created_at, updated_at
+	`
+	return scanUser(r.pool.QueryRow(ctx, q, id, isActive))
 }
 
 func (r *PostgresRepository) LinkAndUpdateKaelUser(ctx context.Context, userID string, claims *KaelIDClaims) (*User, error) {
@@ -186,6 +253,16 @@ func (r *PostgresRepository) RevokeSession(ctx context.Context, id string) error
 		WHERE id = $1 AND revoked_at IS NULL
 	`
 	_, err := r.pool.Exec(ctx, q, id)
+	return err
+}
+
+func (r *PostgresRepository) RevokeSessionsByUserID(ctx context.Context, userID string) error {
+	const q = `
+		UPDATE sessions
+		SET revoked_at = NOW()
+		WHERE user_id = $1 AND revoked_at IS NULL
+	`
+	_, err := r.pool.Exec(ctx, q, userID)
 	return err
 }
 

@@ -56,6 +56,11 @@ func NotFound(code, message string) *Error {
 	return New(http.StatusNotFound, code, message)
 }
 
+// Conflict returns a 409 error.
+func Conflict(code, message string) *Error {
+	return New(http.StatusConflict, code, message)
+}
+
 // ServiceUnavailable returns a 503 error.
 func ServiceUnavailable(code, message string) *Error {
 	return New(http.StatusServiceUnavailable, code, message)

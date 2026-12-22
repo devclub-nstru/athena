@@ -349,6 +349,149 @@ func (s *Service) RevokeBackupKey(ctx context.Context, keyID, userID string) err
 	return nil
 }
 
+// BootstrapAdmin creates the initial admin user and issues a signed backup PEM
+// key. Refuses to run if an active admin already exists unless force is true.
+func (s *Service) BootstrapAdmin(
+	ctx context.Context,
+	email, name, keyName string,
+	expiresAt *time.Time,
+	force bool,
+) (*User, *CreateBackupKeyResponse, error) {
+	email = strings.TrimSpace(strings.ToLower(email))
+	if email == "" {
+		return nil, nil, apperror.BadRequest("invalid_email", "admin email is required")
+	}
+	keyName = strings.TrimSpace(keyName)
+	if keyName == "" {
+		keyName = "bootstrap-admin"
+	}
+
+	adminCount, err := s.repo.CountActiveAdmins(ctx)
+	if err != nil {
+		s.logger.Error("count active admins failed", "error", err)
+		return nil, nil, apperror.Internal("failed to check existing admins")
+	}
+	if adminCount > 0 && !force {
+		return nil, nil, apperror.Conflict("admin_already_exists", "an active admin already exists; re-run with --force to override")
+	}
+
+	if _, err := s.repo.FindUserByEmail(ctx, email); err == nil {
+		return nil, nil, apperror.Conflict("email_already_exists", "a user with this email already exists")
+	} else if !errors.Is(err, ErrNotFound) {
+		s.logger.Error("lookup bootstrap admin email failed", "error", err)
+		return nil, nil, apperror.Internal("failed to check email availability")
+	}
+
+	user, err := s.repo.CreateAdminUser(ctx, email, name)
+	if err != nil {
+		s.logger.Error("create bootstrap admin failed", "error", err)
+		return nil, nil, apperror.Internal("failed to create admin user")
+	}
+
+	keyID, fingerprint, pemStr, err := s.signer.IssueBackupKey(user.ID, expiresAt)
+	if err != nil {
+		s.logger.Error("issue bootstrap admin key failed", "error", err)
+		return nil, nil, apperror.Internal("failed to issue backup key")
+	}
+
+	record, err := s.repo.CreateBackupKey(ctx, &BackupKey{
+		UserID:      user.ID,
+		Name:        keyName,
+		KeyID:       keyID,
+		Fingerprint: fingerprint,
+		ExpiresAt:   expiresAt,
+	})
+	if err != nil {
+		s.logger.Error("persist bootstrap admin key failed", "error", err)
+		return nil, nil, apperror.Internal("failed to save backup key")
+	}
+
+	return user, &CreateBackupKeyResponse{Key: *record, PEM: pemStr}, nil
+}
+
+// ListUsers returns all users ordered by creation time.
+func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
+	users, err := s.repo.ListUsers(ctx)
+	if err != nil {
+		s.logger.Error("list users failed", "error", err)
+		return nil, apperror.Internal("failed to list users")
+	}
+	return users, nil
+}
+
+// UpdateUserRole promotes or demotes a user while protecting the last active admin.
+func (s *Service) UpdateUserRole(ctx context.Context, targetUserID string, newRole Role) (*User, error) {
+	if !newRole.IsValid() {
+		return nil, apperror.BadRequest("invalid_role", "role must be one of: viewer, developer, admin")
+	}
+
+	target, err := s.repo.FindUserByID(ctx, targetUserID)
+	if errors.Is(err, ErrNotFound) {
+		return nil, apperror.NotFound("user_not_found", "user not found")
+	}
+	if err != nil {
+		s.logger.Error("lookup user for role update failed", "error", err)
+		return nil, apperror.Internal("failed to load user")
+	}
+
+	if target.Role == RoleAdmin && target.IsActive && newRole != RoleAdmin {
+		if err := s.ensureNotLastAdmin(ctx); err != nil {
+			return nil, err
+		}
+	}
+
+	updated, err := s.repo.UpdateUserRole(ctx, targetUserID, newRole)
+	if err != nil {
+		s.logger.Error("update user role failed", "error", err)
+		return nil, apperror.Internal("failed to update user role")
+	}
+	return updated, nil
+}
+
+// UpdateUserStatus enables or disables a user while protecting the last active
+// admin. Disabling a user revokes all of their active sessions.
+func (s *Service) UpdateUserStatus(ctx context.Context, targetUserID string, isActive bool) (*User, error) {
+	target, err := s.repo.FindUserByID(ctx, targetUserID)
+	if errors.Is(err, ErrNotFound) {
+		return nil, apperror.NotFound("user_not_found", "user not found")
+	}
+	if err != nil {
+		s.logger.Error("lookup user for status update failed", "error", err)
+		return nil, apperror.Internal("failed to load user")
+	}
+
+	if target.Role == RoleAdmin && target.IsActive && !isActive {
+		if err := s.ensureNotLastAdmin(ctx); err != nil {
+			return nil, err
+		}
+	}
+
+	updated, err := s.repo.UpdateUserActive(ctx, targetUserID, isActive)
+	if err != nil {
+		s.logger.Error("update user status failed", "error", err)
+		return nil, apperror.Internal("failed to update user status")
+	}
+
+	if !isActive {
+		if err := s.repo.RevokeSessionsByUserID(ctx, targetUserID); err != nil {
+			s.logger.Error("revoke disabled user sessions failed", "error", err)
+		}
+	}
+	return updated, nil
+}
+
+func (s *Service) ensureNotLastAdmin(ctx context.Context) error {
+	count, err := s.repo.CountActiveAdmins(ctx)
+	if err != nil {
+		s.logger.Error("count active admins failed", "error", err)
+		return apperror.Internal("failed to verify admin count")
+	}
+	if count <= 1 {
+		return apperror.Conflict("last_admin_protected", "cannot demote or disable the last active admin")
+	}
+	return nil
+}
+
 func (s *Service) upsertKaelUser(ctx context.Context, claims *KaelIDClaims) (*User, error) {
 	// 1. Always match on immutable Kael sub first.
 	user, err := s.repo.FindUserByKaelSub(ctx, claims.Subject)

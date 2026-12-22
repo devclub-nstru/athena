@@ -40,3 +40,25 @@ func RequireAuth(svc *Service) func(http.Handler) http.Handler {
 		})
 	}
 }
+
+// RequireRole ensures the authenticated user holds one of the allowed roles.
+func RequireRole(allowed ...Role) func(http.Handler) http.Handler {
+	roleSet := make(map[Role]struct{}, len(allowed))
+	for _, r := range allowed {
+		roleSet[r] = struct{}{}
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ac, ok := FromContext(r.Context())
+			if !ok {
+				response.Error(w, apperror.Unauthorized("unauthenticated", "authentication required"))
+				return
+			}
+			if _, ok := roleSet[ac.User.Role]; !ok {
+				response.Error(w, apperror.Forbidden("insufficient_role", "you do not have permission to perform this action"))
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}

@@ -14,6 +14,11 @@ const (
 	RoleAdmin     Role = "admin"
 )
 
+// IsValid reports whether r is one of Athena's supported roles.
+func (r Role) IsValid() bool {
+	return r == RoleViewer || r == RoleDeveloper || r == RoleAdmin
+}
+
 // AuthMethod mirrors the allowed values of sessions.auth_method.
 type AuthMethod string
 

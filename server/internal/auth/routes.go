@@ -22,6 +22,14 @@ func Routes(svc *Service) chi.Router {
 		authed.Get("/keys", h.ListKeys)
 		authed.Post("/keys", h.CreateKey)
 		authed.Delete("/keys/{id}", h.RevokeKey)
+
+		// Admin-only user & role management
+		authed.Route("/admin", func(admin chi.Router) {
+			admin.Use(RequireRole(RoleAdmin))
+			admin.Get("/users", h.ListUsers)
+			admin.Patch("/users/{id}/role", h.UpdateUserRole)
+			admin.Patch("/users/{id}/status", h.UpdateUserStatus)
+		})
 	})
 
 	return r

@@ -60,3 +60,18 @@ type BackupKeyListResponse struct {
 type MessageResponse struct {
 	Message string `json:"message"`
 }
+
+// UpdateUserRoleRequest is the JSON payload for PATCH /api/auth/admin/users/{id}/role.
+type UpdateUserRoleRequest struct {
+	Role Role `json:"role"`
+}
+
+// UpdateUserStatusRequest is the JSON payload for PATCH /api/auth/admin/users/{id}/status.
+type UpdateUserStatusRequest struct {
+	IsActive bool `json:"is_active"`
+}
+
+// UserListResponse is returned by GET /api/auth/admin/users.
+type UserListResponse struct {
+	Users []User `json:"users"`
+}
