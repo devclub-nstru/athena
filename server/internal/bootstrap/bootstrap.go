@@ -85,7 +85,7 @@ func New(ctx context.Context) (*application.App, *http.Server, error) {
 	workloadSvc.SetRuntime(dockerClient)
 	infraOps := infraops.NewBundle(workloadSvc, dockerClient, auditSvc, logger)
 	ctrl := scheduler.NewController(workloadRepo, workloadSvc, dockerClient, cfg.Docker.Network, cfg.Docker.ReconcileInterval, logger)
-	workloadSvc.SetTrigger(ctrl.Trigger)
+	workloadSvc.SetCoordinator(ctrl)
 
 	unauthLimiter := ratelimit.New(ratelimit.Config{
 		Rate:       cfg.RateLimit.UnauthRPS,

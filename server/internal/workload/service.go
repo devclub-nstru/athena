@@ -14,18 +14,23 @@ import (
 	"github.com/devclub-nstru/athena/internal/runtime"
 )
 
-// TriggerFunc notifies the scheduler controller to reconcile immediately.
-type TriggerFunc func()
+// LifecycleCoordinator serializes destructive container/volume mutations with
+// the background reconciler so scheduler remains the sole Docker mutator.
+type LifecycleCoordinator interface {
+	Trigger()
+	DeleteWorkload(ctx context.Context, w *Workload, deleteDB func(ctx context.Context) error) error
+	RecreateWorkload(ctx context.Context, w *Workload, resetVolumes bool) error
+}
 
 // Service manages projects, services, shared infra, encrypted env vars, and
 // dependency graphs.
 type Service struct {
-	repo    Repository
-	cipher  *crypto.Cipher
-	audit   *audit.Service
-	rt      runtime.Runtime
-	logger  *slog.Logger
-	trigger TriggerFunc
+	repo        Repository
+	cipher      *crypto.Cipher
+	audit       *audit.Service
+	rt          runtime.Runtime
+	logger      *slog.Logger
+	coordinator LifecycleCoordinator
 }
 
 // NewService constructs a workload Service.
@@ -41,19 +46,19 @@ func NewService(repo Repository, cipher *crypto.Cipher, auditSvc *audit.Service,
 	}
 }
 
-// SetRuntime attaches the container runtime for live log streaming.
+// SetRuntime attaches the container runtime for live log streaming and exec checks.
 func (s *Service) SetRuntime(rt runtime.Runtime) {
 	s.rt = rt
 }
 
-// SetTrigger registers the scheduler nudge callback invoked after mutations.
-func (s *Service) SetTrigger(fn TriggerFunc) {
-	s.trigger = fn
+// SetCoordinator attaches the scheduler LifecycleCoordinator.
+func (s *Service) SetCoordinator(c LifecycleCoordinator) {
+	s.coordinator = c
 }
 
 func (s *Service) notifyScheduler() {
-	if s.trigger != nil {
-		s.trigger()
+	if s.coordinator != nil {
+		s.coordinator.Trigger()
 	}
 }
 
@@ -391,9 +396,6 @@ func (s *Service) UpdateWorkload(ctx context.Context, actorID, actorRole, id str
 		if err := s.repo.ReplacePorts(ctx, id, ports); err != nil {
 			return nil, apperror.Internal("failed to update ports")
 		}
-		// Port changes require container recreation to take effect.
-		s.stopAndRemoveWorkloadContainers(ctx, id)
-		_ = s.repo.ReplaceInstances(ctx, id, nil)
 	}
 	if req.Volumes != nil {
 		vols, err := normalizeVolumes(req.Volumes)
@@ -403,9 +405,6 @@ func (s *Service) UpdateWorkload(ctx context.Context, actorID, actorRole, id str
 		if err := s.repo.UpdateWorkloadVolumes(ctx, id, vols); err != nil {
 			return nil, apperror.Internal("failed to update volumes")
 		}
-		// Volume mount changes require container recreation to take effect.
-		s.stopAndRemoveWorkloadContainers(ctx, id)
-		_ = s.repo.ReplaceInstances(ctx, id, nil)
 	}
 	s.recordAudit(ctx, audit.Event{
 		Action:     audit.ActionWorkloadUpdated,
@@ -444,7 +443,7 @@ func (s *Service) ScaleWorkload(ctx context.Context, actorID, actorRole, id stri
 }
 
 // DeleteWorkload removes the workload record along with its Docker containers
-// and any named persistent volumes.
+// and any named persistent volumes via the serialized scheduler coordinator.
 func (s *Service) DeleteWorkload(ctx context.Context, actorID, actorRole, id string) error {
 	wl, err := s.repo.FindWorkloadByID(ctx, id)
 	if errors.Is(err, ErrNotFound) {
@@ -454,14 +453,25 @@ func (s *Service) DeleteWorkload(ctx context.Context, actorID, actorRole, id str
 		return apperror.Internal("failed to load workload")
 	}
 
-	s.stopAndRemoveWorkloadContainers(ctx, id)
-	s.removeWorkloadVolumes(ctx, wl)
-
-	if err := s.repo.DeleteWorkload(ctx, id); errors.Is(err, ErrNotFound) {
-		return apperror.NotFound("workload_not_found", "workload not found")
-	} else if err != nil {
-		return apperror.Internal("failed to delete workload")
+	deleteDB := func(ctx context.Context) error {
+		if err := s.repo.DeleteWorkload(ctx, id); errors.Is(err, ErrNotFound) {
+			return apperror.NotFound("workload_not_found", "workload not found")
+		} else if err != nil {
+			return apperror.Internal("failed to delete workload")
+		}
+		return nil
 	}
+
+	if s.coordinator != nil {
+		if err := s.coordinator.DeleteWorkload(ctx, wl, deleteDB); err != nil {
+			return err
+		}
+	} else {
+		if err := deleteDB(ctx); err != nil {
+			return err
+		}
+	}
+
 	s.recordAudit(ctx, audit.Event{
 		Action:     audit.ActionWorkloadDeleted,
 		Outcome:    audit.OutcomeSuccess,
@@ -471,12 +481,12 @@ func (s *Service) DeleteWorkload(ctx context.Context, actorID, actorRole, id str
 		TargetID:   id,
 		Metadata:   map[string]any{"slug": wl.Slug, "volumes_removed": len(wl.Volumes)},
 	})
-	s.notifyScheduler()
 	return nil
 }
 
 // RecreateWorkload stops and removes a workload's containers (and optionally
-// deletes its persistent volumes so init scripts like Postgres re-run).
+// deletes its persistent volumes so init scripts like Postgres re-run) via
+// the serialized scheduler coordinator.
 func (s *Service) RecreateWorkload(ctx context.Context, actorID, actorRole, id string, resetVolumes bool) error {
 	wl, err := s.repo.FindWorkloadByID(ctx, id)
 	if errors.Is(err, ErrNotFound) {
@@ -486,12 +496,14 @@ func (s *Service) RecreateWorkload(ctx context.Context, actorID, actorRole, id s
 		return apperror.Internal("failed to load workload")
 	}
 
-	s.stopAndRemoveWorkloadContainers(ctx, id)
-	if resetVolumes {
-		s.removeWorkloadVolumes(ctx, wl)
+	if s.coordinator != nil {
+		if err := s.coordinator.RecreateWorkload(ctx, wl, resetVolumes); err != nil {
+			return err
+		}
+	} else {
+		_ = s.repo.ReplaceInstances(ctx, id, nil)
+		_ = s.repo.UpdateWorkloadStatus(ctx, id, StatusPending, "")
 	}
-	_ = s.repo.ReplaceInstances(ctx, id, nil)
-	_ = s.repo.UpdateWorkloadStatus(ctx, id, StatusPending, "")
 
 	s.recordAudit(ctx, audit.Event{
 		Action:     audit.ActionWorkloadUpdated,
@@ -502,37 +514,7 @@ func (s *Service) RecreateWorkload(ctx context.Context, actorID, actorRole, id s
 		TargetID:   id,
 		Metadata:   map[string]any{"recreated": true, "reset_volumes": resetVolumes},
 	})
-	s.notifyScheduler()
 	return nil
-}
-
-func (s *Service) stopAndRemoveWorkloadContainers(ctx context.Context, workloadID string) {
-	if s.rt == nil || !s.rt.IsHealthy() {
-		return
-	}
-	instances, err := s.repo.ListInstances(ctx, workloadID)
-	if err != nil {
-		return
-	}
-	for _, inst := range instances {
-		_ = s.rt.StopContainer(ctx, inst.ContainerID, 10)
-		_ = s.rt.RemoveContainer(ctx, inst.ContainerID, true)
-	}
-}
-
-func (s *Service) removeWorkloadVolumes(ctx context.Context, wl *Workload) {
-	if s.rt == nil || !s.rt.IsHealthy() || wl == nil {
-		return
-	}
-	for _, v := range wl.Volumes {
-		if v.Name == "" {
-			continue
-		}
-		volName := infraspec.DockerVolumeName(wl.Slug, v.Name)
-		if err := s.rt.RemoveVolume(ctx, volName, true); err != nil {
-			s.logger.Warn("remove volume failed", "volume", volName, "error", err)
-		}
-	}
 }
 
 // ResolveExecTarget resolves a running container and decrypted environment for

@@ -11,6 +11,7 @@ const (
 	LabelWorkloadID   = "athena.workload_id"
 	LabelWorkloadName = "athena.workload_name"
 	LabelReplicaIndex = "athena.replica_index"
+	LabelSpecHash     = "athena.spec_hash"
 )
 
 // PortBinding describes a container port and optional host port mapping.
@@ -35,6 +36,7 @@ type ContainerSpec struct {
 	WorkloadID   string
 	WorkloadName string
 	ReplicaIndex int
+	SpecHash     string
 	Network      string
 	Env          []string // KEY=VALUE entries
 	Ports        []PortBinding
@@ -51,6 +53,7 @@ type ContainerInfo struct {
 	WorkloadID   string
 	WorkloadName string
 	ReplicaIndex int
+	SpecHash     string
 	State        string // created | running | exited | paused | dead | ...
 	HealthStatus string // healthy | unhealthy | starting | none
 	HostPorts    []int

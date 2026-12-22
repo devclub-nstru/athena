@@ -274,6 +274,9 @@ func (d *DockerClient) CreateAndStartContainer(ctx context.Context, spec Contain
 		LabelWorkloadName: spec.WorkloadName,
 		LabelReplicaIndex: strconv.Itoa(spec.ReplicaIndex),
 	}
+	if spec.SpecHash != "" {
+		labels[LabelSpecHash] = spec.SpecHash
+	}
 
 	binds := make([]string, 0, len(spec.Volumes))
 	for _, v := range spec.Volumes {
@@ -456,6 +459,7 @@ func (d *DockerClient) listContainers(ctx context.Context, path string) ([]Conta
 			WorkloadID:   c.Labels[LabelWorkloadID],
 			WorkloadName: c.Labels[LabelWorkloadName],
 			ReplicaIndex: idx,
+			SpecHash:     c.Labels[LabelSpecHash],
 			State:        strings.ToLower(c.State),
 			HealthStatus: health,
 			HostPorts:    hostPorts,
