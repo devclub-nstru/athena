@@ -17,9 +17,9 @@ func (f *fakeAuditRepo) Insert(_ context.Context, e Event) error {
 	return nil
 }
 
-func (f *fakeAuditRepo) List(_ context.Context, filter Filter) ([]Entry, error) {
+func (f *fakeAuditRepo) List(_ context.Context, filter Filter) ([]Entry, int, error) {
 	f.last = filter
-	return []Entry{}, nil
+	return []Entry{}, 0, nil
 }
 
 func TestAuditServiceRecordAndList(t *testing.T) {

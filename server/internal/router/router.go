@@ -45,7 +45,14 @@ func New(app *application.App) *chi.Mux {
 
 				if app.Audit != nil {
 					auditHandler := audit.NewHandler(app.Audit)
-					authed.With(auth.RequireRole(auth.RoleAdmin)).Get("/api/audit/logs", auditHandler.List)
+					authed.Get("/api/audit/logs", auditHandler.List(func(r *http.Request) (string, bool) {
+						ac, ok := auth.FromContext(r.Context())
+						if !ok {
+							return "", true
+						}
+						selfOnly := ac.User.Role != auth.RoleDeveloper && ac.User.Role != auth.RoleAdmin
+						return ac.User.ID, selfOnly
+					}))
 				}
 			})
 		} else {

@@ -1,17 +1,17 @@
 "use client";
 
-import { Loader2, LogOut } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect } from "react";
+import { Sidebar } from "@/components/layout/sidebar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { isUnauthorizedError } from "@/lib/api";
-import { useHealthQuery, useLogoutMutation, useMeQuery } from "@/lib/queries";
+import { useLogoutMutation, useMeQuery } from "@/lib/queries";
 
 export default function HomePage() {
   const router = useRouter();
   const meQuery = useMeQuery();
-  const healthQuery = useHealthQuery();
   const logoutMutation = useLogoutMutation();
 
   useEffect(() => {
@@ -29,11 +29,37 @@ export default function HomePage() {
     router.replace("/login");
   }
 
-  if (meQuery.isLoading || (meQuery.isError && isUnauthorizedError(meQuery.error))) {
+  if (
+    meQuery.isLoading ||
+    (meQuery.isError && isUnauthorizedError(meQuery.error))
+  ) {
     return (
-      <main className="flex min-h-screen items-center justify-center bg-background">
-        <Loader2 className="h-4 w-4 animate-spin text-subtle" aria-hidden="true" />
-      </main>
+      <div className="flex min-h-screen bg-background">
+        <aside className="flex h-screen w-56 shrink-0 flex-col border-r border-border bg-surface p-3">
+          <Skeleton className="mb-6 h-5 w-20" />
+          <div className="flex-1 space-y-2">
+            <Skeleton className="h-8 w-full" />
+            <Skeleton className="h-8 w-full" />
+          </div>
+          <Skeleton className="h-10 w-full" />
+        </aside>
+        <main className="min-w-0 flex-1 px-8 py-8">
+          <Skeleton className="h-5 w-28" />
+          <div className="mt-6 max-w-2xl space-y-4 rounded-lg border border-border bg-surface p-5">
+            <div className="flex justify-between">
+              <div className="space-y-2">
+                <Skeleton className="h-4 w-36" />
+                <Skeleton className="h-3 w-48" />
+              </div>
+              <div className="flex gap-2">
+                <Skeleton className="h-5 w-14" />
+                <Skeleton className="h-5 w-14" />
+              </div>
+            </div>
+            <Skeleton className="h-3 w-32" />
+          </div>
+        </main>
+      </div>
     );
   }
 
@@ -41,7 +67,11 @@ export default function HomePage() {
     return (
       <main className="flex min-h-screen flex-col items-center justify-center gap-4 bg-background px-6">
         <p className="text-xs text-muted">Could not load your session.</p>
-        <Button variant="secondary" size="sm" onClick={() => router.replace("/login")}>
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={() => router.replace("/login")}
+        >
           Go to sign in
         </Button>
       </main>
@@ -49,33 +79,24 @@ export default function HomePage() {
   }
 
   const { user, auth_method, session_id } = meQuery.data;
-  const health = healthQuery.data;
 
   return (
-    <div className="min-h-screen bg-background">
-      <header className="border-b border-border bg-surface">
-        <div className="mx-auto flex h-12 max-w-5xl items-center justify-between px-6">
-          <span className="text-sm font-medium text-foreground">Athena</span>
+    <div className="flex min-h-screen bg-background">
+      <Sidebar
+        user={user}
+        onLogout={handleLogout}
+        loggingOut={logoutMutation.isPending}
+      />
 
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={handleLogout}
-            loading={logoutMutation.isPending}
-          >
-            <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-            Sign out
-          </Button>
-        </div>
-      </header>
+      <main className="min-w-0 flex-1 px-8 py-8">
+        <h1 className="text-base font-medium text-foreground">Overview</h1>
 
-      <main className="mx-auto max-w-5xl px-6 py-10">
-        <div className="rounded-lg border border-border bg-surface p-6">
+        <div className="mt-6 max-w-2xl rounded-lg border border-border bg-surface p-5">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="space-y-1">
-              <h1 className="text-base font-medium text-foreground">
+              <p className="text-sm font-medium text-foreground">
                 {user.name || user.email}
-              </h1>
+              </p>
               <p className="font-mono text-xs text-muted">{user.email}</p>
             </div>
             <div className="flex items-center gap-2">
@@ -84,27 +105,11 @@ export default function HomePage() {
             </div>
           </div>
 
-          <div className="mt-6 border-t border-border pt-4">
-            <dl className="grid grid-cols-1 gap-4 text-xs sm:grid-cols-3">
-              <div>
-                <dt className="text-subtle">Session</dt>
-                <dd className="mt-1 font-mono text-muted">
-                  {session_id.slice(0, 8)}...
-                </dd>
-              </div>
-              <div>
-                <dt className="text-subtle">Environment</dt>
-                <dd className="mt-1 font-mono text-muted">
-                  {health?.environment ?? "—"}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-subtle">Auth mode</dt>
-                <dd className="mt-1 font-mono text-muted">
-                  {health?.auth.mode ?? "—"}
-                </dd>
-              </div>
-            </dl>
+          <div className="mt-5 border-t border-border pt-4 text-xs">
+            <span className="text-subtle">Session </span>
+            <span className="font-mono text-muted">
+              {session_id.slice(0, 8)}
+            </span>
           </div>
         </div>
       </main>

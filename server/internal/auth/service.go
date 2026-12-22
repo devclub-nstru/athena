@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	backupKeySessionTTL = 24 * time.Hour
-	kaelSessionTTL      = 30 * 24 * time.Hour
+	backupKeySessionTTL        = 24 * time.Hour
+	kaelSessionTTL             = 30 * 24 * time.Hour
+	MaxActiveBackupKeysPerUser = 2
 )
 
 // Service orchestrates Kael OIDC authentication, backup PEM key authentication,
@@ -405,10 +406,23 @@ func (s *Service) HandleBackchannelLogout(ctx context.Context, logoutToken strin
 }
 
 // IssueBackupKey generates a new signed backup PEM key for the given user.
+// Enforces a hard limit of MaxActiveBackupKeysPerUser active keys per user.
 func (s *Service) IssueBackupKey(ctx context.Context, userID string, req CreateBackupKeyRequest) (*CreateBackupKeyResponse, error) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		return nil, apperror.BadRequest("invalid_name", "key name is required")
+	}
+
+	activeCount, err := s.repo.CountActiveBackupKeysByUser(ctx, userID)
+	if err != nil {
+		s.logger.Error("count active backup keys failed", "error", err)
+		return nil, apperror.Internal("failed to check backup key limit")
+	}
+	if activeCount >= MaxActiveBackupKeysPerUser {
+		return nil, apperror.Conflict(
+			"backup_key_limit_reached",
+			"maximum of 2 active backup keys reached; revoke an existing key first",
+		)
 	}
 
 	var expiresAt *time.Time
@@ -548,6 +562,85 @@ func (s *Service) BootstrapAdmin(
 		TargetType: audit.TargetUser,
 		TargetID:   user.ID,
 		Metadata:   map[string]any{"email": user.Email, "key_id": record.KeyID, "force": force},
+	})
+	return user, &CreateBackupKeyResponse{Key: *record, PEM: pemStr}, nil
+}
+
+// PromoteExistingToAdmin promotes an already-registered user to active admin
+// and issues a signed backup PEM key.
+func (s *Service) PromoteExistingToAdmin(
+	ctx context.Context,
+	email, keyName string,
+	expiresAt *time.Time,
+	force bool,
+) (*User, *CreateBackupKeyResponse, error) {
+	email = strings.TrimSpace(strings.ToLower(email))
+	if email == "" {
+		return nil, nil, apperror.BadRequest("invalid_email", "admin email is required")
+	}
+	keyName = strings.TrimSpace(keyName)
+	if keyName == "" {
+		keyName = "bootstrap-admin"
+	}
+
+	user, err := s.repo.FindUserByEmail(ctx, email)
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil, apperror.NotFound("user_not_found", "user not found")
+	}
+	if err != nil {
+		s.logger.Error("lookup user to promote failed", "error", err)
+		return nil, nil, apperror.Internal("failed to load user")
+	}
+
+	adminCount, err := s.repo.CountActiveAdmins(ctx)
+	if err != nil {
+		s.logger.Error("count active admins failed", "error", err)
+		return nil, nil, apperror.Internal("failed to check existing admins")
+	}
+	if adminCount > 0 && !force {
+		return nil, nil, apperror.Conflict("admin_already_exists", "an active admin already exists; re-run with --force to override")
+	}
+
+	if user.Role != RoleAdmin {
+		user, err = s.repo.UpdateUserRole(ctx, user.ID, RoleAdmin)
+		if err != nil {
+			s.logger.Error("promote user to admin failed", "error", err)
+			return nil, nil, apperror.Internal("failed to promote user to admin")
+		}
+	}
+	if !user.IsActive {
+		user, err = s.repo.UpdateUserActive(ctx, user.ID, true)
+		if err != nil {
+			s.logger.Error("activate promoted admin failed", "error", err)
+			return nil, nil, apperror.Internal("failed to activate user")
+		}
+	}
+
+	keyID, fingerprint, pemStr, err := s.signer.IssueBackupKey(user.ID, expiresAt)
+	if err != nil {
+		s.logger.Error("issue backup key for promoted admin failed", "error", err)
+		return nil, nil, apperror.Internal("failed to issue backup key")
+	}
+	record, err := s.repo.CreateBackupKey(ctx, &BackupKey{
+		UserID:      user.ID,
+		Name:        keyName,
+		KeyID:       keyID,
+		Fingerprint: fingerprint,
+		ExpiresAt:   expiresAt,
+	})
+	if err != nil {
+		s.logger.Error("persist backup key for promoted admin failed", "error", err)
+		return nil, nil, apperror.Internal("failed to save backup key")
+	}
+
+	s.recordAudit(ctx, audit.Event{
+		Action:     audit.ActionAdminBootstrapped,
+		Outcome:    audit.OutcomeSuccess,
+		ActorID:    user.ID,
+		ActorRole:  string(user.Role),
+		TargetType: audit.TargetUser,
+		TargetID:   user.ID,
+		Metadata:   map[string]any{"email": user.Email, "key_id": record.KeyID, "promoted_existing": true, "force": force},
 	})
 	return user, &CreateBackupKeyResponse{Key: *record, PEM: pemStr}, nil
 }

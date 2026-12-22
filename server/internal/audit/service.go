@@ -72,13 +72,14 @@ func (s *Service) List(ctx context.Context, f Filter) (*ListResponse, error) {
 		f.Offset = 0
 	}
 
-	entries, err := s.repo.List(ctx, f)
+	entries, total, err := s.repo.List(ctx, f)
 	if err != nil {
 		s.logger.Error("failed to query audit logs", "error", err)
 		return nil, apperror.Internal("failed to list audit logs")
 	}
 	return &ListResponse{
 		Logs:   entries,
+		Total:  total,
 		Limit:  f.Limit,
 		Offset: f.Offset,
 	}, nil

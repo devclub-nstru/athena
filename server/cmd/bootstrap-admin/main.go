@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/devclub-nstru/athena/internal/apperror"
 	"github.com/devclub-nstru/athena/internal/audit"
 	"github.com/devclub-nstru/athena/internal/auth"
 	"github.com/devclub-nstru/athena/internal/config"
@@ -30,7 +32,7 @@ func run() error {
 	keyName := flag.String("key-name", "bootstrap-admin", "label stored for the backup key")
 	outPath := flag.String("out", "", "optional path to write the signed PEM key (0600); prints to stdout if omitted")
 	expiresIn := flag.String("expires-in", "", "optional Go duration for key expiration (e.g. 720h)")
-	force := flag.Bool("force", false, "allow creating an admin even if an active admin already exists")
+	force := flag.Bool("force", false, "allow creating/promoting an admin even if an active admin already exists")
 	flag.Parse()
 
 	if strings.TrimSpace(*email) == "" {
@@ -60,7 +62,7 @@ func run() error {
 		return fmt.Errorf("load private key: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -81,10 +83,21 @@ func run() error {
 
 	user, keyResp, err := svc.BootstrapAdmin(ctx, *email, *name, *keyName, expiresAt, *force)
 	if err != nil {
-		return err
+		var appErr *apperror.Error
+		if errors.As(err, &appErr) && appErr.Code == "email_already_exists" {
+			if !confirmPromote(strings.TrimSpace(strings.ToLower(*email))) {
+				return errors.New("aborted")
+			}
+			user, keyResp, err = svc.PromoteExistingToAdmin(ctx, *email, *keyName, expiresAt, *force)
+			if err != nil {
+				return err
+			}
+		} else {
+			return err
+		}
 	}
 
-	fmt.Fprintf(os.Stderr, "Created admin user %s (%s) with backup key id=%s fingerprint=%s\n",
+	fmt.Fprintf(os.Stderr, "Bootstrapped admin user %s (%s) with backup key id=%s fingerprint=%s\n",
 		user.Email, user.ID, keyResp.Key.KeyID, keyResp.Key.Fingerprint)
 
 	if path := strings.TrimSpace(*outPath); path != "" {
@@ -100,4 +113,15 @@ func run() error {
 
 	fmt.Print(keyResp.PEM)
 	return nil
+}
+
+func confirmPromote(email string) bool {
+	fmt.Fprintf(os.Stderr, "User %q already exists. Promote to admin and issue a backup key? [y/N]: ", email)
+	reader := bufio.NewReader(os.Stdin)
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		return false
+	}
+	answer := strings.ToLower(strings.TrimSpace(line))
+	return answer == "y" || answer == "yes"
 }

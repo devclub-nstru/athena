@@ -194,13 +194,31 @@ func (f *fakeRepo) CreateBackupKey(_ context.Context, k *BackupKey) (*BackupKey,
 	f.backupKeys[k.ID] = &cp
 	return &cp, nil
 }
+func (f *fakeRepo) CountActiveBackupKeysByUser(_ context.Context, userID string) (int, error) {
+	n := 0
+	now := time.Now().UTC()
+	for _, k := range f.backupKeys {
+		if k.UserID == userID && k.RevokedAt == nil && (k.ExpiresAt == nil || k.ExpiresAt.After(now)) {
+			n++
+		}
+	}
+	return n, nil
+}
 func (f *fakeRepo) FindActiveBackupKeyByKeyID(_ context.Context, _ string) (*BackupKey, error) {
 	return nil, ErrNotFound
 }
 func (f *fakeRepo) ListBackupKeysByUser(_ context.Context, _ string) ([]BackupKey, error) {
 	return nil, nil
 }
-func (f *fakeRepo) RevokeBackupKey(_ context.Context, _, _ string) error { return nil }
+func (f *fakeRepo) RevokeBackupKey(_ context.Context, id, userID string) error {
+	k, ok := f.backupKeys[id]
+	if !ok || k.UserID != userID || k.RevokedAt != nil {
+		return ErrNotFound
+	}
+	now := time.Now().UTC()
+	k.RevokedAt = &now
+	return nil
+}
 func (f *fakeRepo) TouchBackupKey(_ context.Context, _ string) error     { return nil }
 
 func newTestService(t *testing.T) (*Service, *fakeRepo) {
@@ -394,5 +412,36 @@ func TestDeviceMismatchRevokesSession(t *testing.T) {
 	// Even presenting the original matching cookie afterwards must now fail.
 	if _, err := svc.AuthenticateSession(ctx, tok, devID); err == nil {
 		t.Fatal("expected revoked session to fail even with original device id")
+	}
+}
+
+func TestBackupKeyLimitEnforced(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := newTestService(t)
+
+	k1, err := svc.IssueBackupKey(ctx, "u1", CreateBackupKeyRequest{Name: "key-1"})
+	if err != nil {
+		t.Fatalf("first key error = %v", err)
+	}
+	if _, err := svc.IssueBackupKey(ctx, "u1", CreateBackupKeyRequest{Name: "key-2"}); err != nil {
+		t.Fatalf("second key error = %v", err)
+	}
+
+	// Third active key must be rejected with 409 Conflict.
+	if _, err := svc.IssueBackupKey(ctx, "u1", CreateBackupKeyRequest{Name: "key-3"}); err == nil {
+		t.Fatal("expected 3rd backup key to be rejected")
+	} else {
+		var appErr *apperror.Error
+		if !errors.As(err, &appErr) || appErr.Status != http.StatusConflict {
+			t.Fatalf("expected 409 Conflict, got %v", err)
+		}
+	}
+
+	// Revoking one allows creating a new key again.
+	if err := svc.RevokeBackupKey(ctx, k1.Key.ID, "u1"); err != nil {
+		t.Fatalf("RevokeBackupKey() error = %v", err)
+	}
+	if _, err := svc.IssueBackupKey(ctx, "u1", CreateBackupKeyRequest{Name: "key-3"}); err != nil {
+		t.Fatalf("expected key creation after revoke to succeed, got %v", err)
 	}
 }

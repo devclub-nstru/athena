@@ -44,6 +44,7 @@ type Repository interface {
 
 	// Backup keys
 	CreateBackupKey(ctx context.Context, k *BackupKey) (*BackupKey, error)
+	CountActiveBackupKeysByUser(ctx context.Context, userID string) (int, error)
 	FindActiveBackupKeyByKeyID(ctx context.Context, keyID string) (*BackupKey, error)
 	ListBackupKeysByUser(ctx context.Context, userID string) ([]BackupKey, error)
 	RevokeBackupKey(ctx context.Context, id, userID string) error
@@ -406,6 +407,21 @@ func (r *PostgresRepository) CreateBackupKey(ctx context.Context, k *BackupKey) 
 		k.Fingerprint,
 		k.ExpiresAt,
 	))
+}
+
+func (r *PostgresRepository) CountActiveBackupKeysByUser(ctx context.Context, userID string) (int, error) {
+	const q = `
+		SELECT COUNT(*)
+		FROM backup_keys
+		WHERE user_id = $1
+		  AND revoked_at IS NULL
+		  AND (expires_at IS NULL OR expires_at > NOW())
+	`
+	var count int
+	if err := r.pool.QueryRow(ctx, q, userID).Scan(&count); err != nil {
+		return 0, err
+	}
+	return count, nil
 }
 
 func (r *PostgresRepository) FindActiveBackupKeyByKeyID(ctx context.Context, keyID string) (*BackupKey, error) {

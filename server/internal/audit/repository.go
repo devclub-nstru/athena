@@ -12,7 +12,7 @@ import (
 // Repository persists and queries typed audit log entries.
 type Repository interface {
 	Insert(ctx context.Context, e Event) error
-	List(ctx context.Context, f Filter) ([]Entry, error)
+	List(ctx context.Context, f Filter) ([]Entry, int, error)
 }
 
 // PostgresRepository implements Repository using pgxpool.Pool.
@@ -59,7 +59,7 @@ func (r *PostgresRepository) Insert(ctx context.Context, e Event) error {
 	return err
 }
 
-func (r *PostgresRepository) List(ctx context.Context, f Filter) ([]Entry, error) {
+func (r *PostgresRepository) List(ctx context.Context, f Filter) ([]Entry, int, error) {
 	conditions := make([]string, 0, 7)
 	args := make([]any, 0, 9)
 	idx := 1
@@ -97,7 +97,13 @@ func (r *PostgresRepository) List(ctx context.Context, f Filter) ([]Entry, error
 		where = "WHERE " + strings.Join(conditions, " AND ")
 	}
 
-	args = append(args, f.Limit, f.Offset)
+	var total int
+	countQuery := fmt.Sprintf(`SELECT COUNT(*) FROM audit_logs %s`, where)
+	if err := r.pool.QueryRow(ctx, countQuery, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	listArgs := append(append([]any{}, args...), f.Limit, f.Offset)
 	q := fmt.Sprintf(`
 		SELECT id, action, outcome, actor_id, actor_role, target_type, target_id,
 		       session_id, device_id, ip_address, user_agent, reason, metadata, created_at
@@ -107,9 +113,9 @@ func (r *PostgresRepository) List(ctx context.Context, f Filter) ([]Entry, error
 		LIMIT $%d OFFSET $%d
 	`, where, idx, idx+1)
 
-	rows, err := r.pool.Query(ctx, q, args...)
+	rows, err := r.pool.Query(ctx, q, listArgs...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 
@@ -136,7 +142,7 @@ func (r *PostgresRepository) List(ctx context.Context, f Filter) ([]Entry, error
 			&metaBytes,
 			&e.CreatedAt,
 		); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		e.Action = Action(action)
 		e.Outcome = Outcome(outcome)
@@ -149,7 +155,7 @@ func (r *PostgresRepository) List(ctx context.Context, f Filter) ([]Entry, error
 		}
 		entries = append(entries, e)
 	}
-	return entries, rows.Err()
+	return entries, total, rows.Err()
 }
 
 func nullableString(s string) *string {

@@ -1,11 +1,11 @@
 "use client";
 
-import { Loader2 } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useState } from "react";
 import { BackupKeyForm } from "@/components/auth/backup-key-form";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { getApiErrorMessage } from "@/lib/api";
 import { useHealthQuery } from "@/lib/queries";
 
@@ -44,9 +44,11 @@ export function LoginCard() {
         {callbackErrorText && <Alert variant="error">{callbackErrorText}</Alert>}
 
         {healthQuery.isLoading ? (
-          <div className="flex items-center gap-2 py-6 text-sm text-subtle">
-            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-            Loading...
+          <div className="space-y-3">
+            <Skeleton className="h-10 w-full" />
+            <div className="flex justify-center">
+              <Skeleton className="h-3.5 w-36" />
+            </div>
           </div>
         ) : healthQuery.isError ? (
           <div className="space-y-3">

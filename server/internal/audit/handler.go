@@ -20,16 +20,28 @@ func NewHandler(svc *Service) *Handler {
 	return &Handler{svc: svc}
 }
 
+// ScopeFromContextFunc extracts the caller's userID and whether they are
+// restricted to viewing only their own audit logs.
+type ScopeFromContextFunc func(r *http.Request) (actorID string, selfOnly bool)
+
 // List serves GET /api/audit/logs with optional filters and pagination.
-func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	filter := Filter{
-		Action:     Action(strings.TrimSpace(q.Get("action"))),
-		Outcome:    Outcome(strings.TrimSpace(q.Get("outcome"))),
-		ActorID:    strings.TrimSpace(q.Get("actor_id")),
-		TargetType: TargetType(strings.TrimSpace(q.Get("target_type"))),
-		TargetID:   strings.TrimSpace(q.Get("target_id")),
-	}
+func (h *Handler) List(scopeFn ScopeFromContextFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		filter := Filter{
+			Action:     Action(strings.TrimSpace(q.Get("action"))),
+			Outcome:    Outcome(strings.TrimSpace(q.Get("outcome"))),
+			ActorID:    strings.TrimSpace(q.Get("actor_id")),
+			TargetType: TargetType(strings.TrimSpace(q.Get("target_type"))),
+			TargetID:   strings.TrimSpace(q.Get("target_id")),
+		}
+
+		if scopeFn != nil {
+			actorID, selfOnly := scopeFn(r)
+			if selfOnly {
+				filter.ActorID = actorID
+			}
+		}
 
 	if raw := strings.TrimSpace(q.Get("since")); raw != "" {
 		t, err := time.Parse(time.RFC3339, raw)
@@ -70,4 +82,5 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response.JSON(w, http.StatusOK, resp)
+	}
 }

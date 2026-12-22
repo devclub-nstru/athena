@@ -1,34 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, isUnauthorizedError } from "@/lib/api";
-import type {
-  AuthResult,
-  HealthResponse,
-  LogoutResponse,
-  MeResponse,
-} from "@/lib/types";
+import type { AuthResult, LogoutResponse, MeResponse } from "@/lib/types";
 
-export const queryKeys = {
-  health: ["health"] as const,
+export const authKeys = {
   me: ["auth", "me"] as const,
 };
 
-export function useHealthQuery() {
-  return useQuery<HealthResponse>({
-    queryKey: queryKeys.health,
-    queryFn: async () => {
-      // /health returns 503 when DB is down, but still includes a valid JSON body.
-      const res = await api.get<HealthResponse>("/health", {
-        validateStatus: (status) => status === 200 || status === 503,
-      });
-      return res.data;
-    },
-    refetchInterval: 30_000,
-  });
-}
-
 export function useMeQuery() {
   return useQuery<MeResponse>({
-    queryKey: queryKeys.me,
+    queryKey: authKeys.me,
     queryFn: async () => {
       const res = await api.get<MeResponse>("/api/auth/me");
       return res.data;
@@ -56,7 +36,7 @@ export function useBackupKeyLoginMutation() {
       return res.data;
     },
     onSuccess: (data) => {
-      queryClient.setQueryData<MeResponse>(queryKeys.me, {
+      queryClient.setQueryData<MeResponse>(authKeys.me, {
         user: data.user,
         session_id: data.session_id,
         auth_method: data.auth_method,
@@ -74,7 +54,7 @@ export function useLogoutMutation() {
       return res.data;
     },
     onSuccess: () => {
-      queryClient.removeQueries({ queryKey: queryKeys.me });
+      queryClient.clear();
     },
   });
 }

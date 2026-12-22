@@ -106,6 +106,7 @@ type Filter struct {
 // ListResponse is the paginated JSON payload returned by GET /api/audit/logs.
 type ListResponse struct {
 	Logs   []Entry `json:"logs"`
+	Total  int     `json:"total"`
 	Limit  int     `json:"limit"`
 	Offset int     `json:"offset"`
 }
